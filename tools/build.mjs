@@ -130,12 +130,19 @@ await writeFile(path.join(OUT, "assets/css/main.css"), css);
 /* scripts + static assets */
 
 await copyTree(path.join(ROOT, "src/js"), path.join(OUT, "assets/js"));
-const jsVersion = hash(
-  (await readdir(path.join(ROOT, "src/js"), { recursive: true }))
+// shared/tariffs.mjs is the single source of truth for the price model: the server imports
+// it directly and the build ships a browser copy under assets/js/lib/.
+await mkdir(path.join(OUT, "assets/js/lib"), { recursive: true });
+await writeFile(path.join(OUT, "assets/js/lib/tariffs.js"), await readFile(path.join(ROOT, "shared/tariffs.mjs"), "utf8"));
+
+const jsSources = [
+  ...(await readdir(path.join(ROOT, "src/js"), { recursive: true }))
     .filter((name) => name.endsWith(".js"))
     .sort()
-    .join(",") + cssVersion,
-);
+    .map(async (name) => `${name}:${await readFile(path.join(ROOT, "src/js", name), "utf8")}`),
+  (async () => `shared/tariffs.mjs:${await readFile(path.join(ROOT, "shared/tariffs.mjs"), "utf8")}`)(),
+];
+const jsVersion = hash((await Promise.all(jsSources)).join("\n") + cssVersion);
 await copyTree(path.join(ROOT, "assets"), path.join(OUT, "assets"));
 
 /* runtime configuration — rewritten by the container entrypoint in production */
@@ -180,6 +187,8 @@ for (const file of pageFiles) {
     path: outName,
     ...meta,
     canonical: siteUrl ? `${siteUrl}/${outName === "index.html" ? "" : outName}` : "",
+    // Absolute even without SITE_URL: the placeholder host is replaced at container start.
+    canonicalUrl: `${siteUrl || "https://resane123.example"}/${outName === "index.html" ? "" : outName}`,
     ogImage: meta.ogImage ?? "assets/images/og-default.jpg",
     ogImageAlt: meta.ogImageAlt ?? "رسانه تراز انقلاب — کارگاه‌ها و جشنواره‌های رسانه‌ای",
     // Absolute so social crawlers resolve it; the placeholder host is replaced at container start.

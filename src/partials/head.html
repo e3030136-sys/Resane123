@@ -3,7 +3,7 @@
 <meta name="color-scheme" content="light">
 <title>{{page.title}}</title>
 <meta name="description" content="{{page.description}}">
-{{#if config.siteUrl}}<link rel="canonical" href="{{page.canonical}}">{{/if}}
+<link rel="canonical" href="{{page.canonicalUrl}}">
 <meta name="theme-color" content="{{site.themeColor}}">
 <meta name="robots" content="{{#if page.noindex}}noindex, follow{{/if}}">
 <meta property="og:type" content="website">
@@ -11,7 +11,7 @@
 <meta property="og:locale" content="fa_IR">
 <meta property="og:title" content="{{page.title}}">
 <meta property="og:description" content="{{page.description}}">
-{{#if config.siteUrl}}<meta property="og:url" content="{{page.canonical}}">{{/if}}
+<meta property="og:url" content="{{page.canonicalUrl}}">
 <meta property="og:image" content="{{page.ogImageUrl}}">
 <meta property="og:image:type" content="image/jpeg">
 <meta property="og:image:width" content="1200">

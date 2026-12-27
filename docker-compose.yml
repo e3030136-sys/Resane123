@@ -9,14 +9,26 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      args:
+        # Baked into the HTML so festival links work without JavaScript.
+        SITE_URL: ${SITE_URL:-}
+        FESTIVAL_BASE_URL: ${FESTIVAL_BASE_URL:-}
     image: resane123:latest
     restart: unless-stopped
     environment:
       APP_ENV: ${APP_ENV:-staging}
       SITE_URL: ${SITE_URL:-}
       FESTIVAL_BASE_URL: ${FESTIVAL_BASE_URL:-}
+      # Request console (recommended): scrypt hash from `npm run admin:hash`.
+      ADMIN_PASSWORD_HASH: ${ADMIN_PASSWORD_HASH:-}
+      ADMIN_NAME: ${ADMIN_NAME:-دبیرخانه}
+      # Optional signing key; without it the key is derived from the password hash.
+      SESSION_SECRET: ${SESSION_SECRET:-}
+      SESSION_TTL_MINUTES: ${SESSION_TTL_MINUTES:-480}
+      # Read-only automation token; the browser console never uses it.
       ADMIN_TOKEN: ${ADMIN_TOKEN:-}
       TRUST_PROXY_HOPS: ${TRUST_PROXY_HOPS:-1}
+      MAX_BODY_BYTES: ${MAX_BODY_BYTES:-16384}
       DATA_DIR: /data
     volumes:
       - requests:/data

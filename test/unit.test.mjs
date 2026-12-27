@@ -9,7 +9,7 @@ import {
   toAsciiDigits,
   toPersianDigits,
 } from "../src/js/lib/dates.js";
-import { estimateEvent, TARIFFS } from "../src/js/lib/tariffs.js";
+import { estimateEvent, TARIFFS } from "../shared/tariffs.mjs";
 
 test("digit helpers convert between Persian and ASCII", () => {
   assert.equal(toPersianDigits("1404"), "۱۴۰۴");

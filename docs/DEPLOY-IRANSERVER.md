@@ -64,6 +64,13 @@ cd /opt/resane123
 cp .env.example .env && chmod 600 .env
 ```
 
+گذرواژهٔ کنسول دبیرخانه را بسازید (هش، نه گذرواژهٔ خام):
+
+```bash
+npm run admin:hash -- "یک گذرواژهٔ بلند و یکتا"
+# خروجی: ADMIN_PASSWORD_HASH=scrypt$…  و  SESSION_SECRET=…
+```
+
 `.env` نمونه‌ی استیجینگ:
 
 ```env
@@ -73,11 +80,20 @@ APP_ENV=staging
 PORT=8080
 HOST=0.0.0.0
 DATA_DIR=/data
+# کنسول درخواست‌ها (الزامی برای پیگیری فرم‌ها)
+ADMIN_PASSWORD_HASH=<خروجی npm run admin:hash>
+ADMIN_NAME=دبیرخانه
+SESSION_SECRET=<خروجی openssl rand -hex 32>
+SESSION_TTL_MINUTES=480
+# توکن اتوماسیون، فقط خواندنی (اختیاری)
 ADMIN_TOKEN=<خروجی openssl rand -hex 32>
 TRUST_PROXY_HOPS=1
 DOMAIN=stage.example.ir
 ACME_EMAIL=admin@example.ir
 ```
+
+> `SITE_URL` و `FESTIVAL_BASE_URL` هم به‌عنوان **آرگومان بیلد** به ایمیج داده می‌شوند
+> (`docker compose build` آن‌ها را از همین `.env` می‌خواند) و هم در زمان اجرا اعمال می‌شوند.
 
 ```bash
 docker compose up -d --build
@@ -85,11 +101,29 @@ docker compose logs -f app            # باید server_started و config نوش
 curl -fsS https://stage.example.ir/api/health
 ```
 
+بررسی سریع پس از بالا آمدن:
+
+```bash
+curl -fsS https://stage.example.ir/api/health          # {"ok":true,…}
+curl -s -o /dev/null -w "%{http_code}\n" https://stage.example.ir/server/index.mjs   # باید 404 باشد
+# ورود به کنسول (کوکی نشست را نگه می‌دارد):
+curl -s -c /tmp/jar -X POST https://stage.example.ir/api/admin/session \
+  -H 'Content-Type: application/json' -d '{"password":"…"}' | head -c 200
+curl -s -b /tmp/jar "https://stage.example.ir/api/admin/requests?pageSize=5" | head -c 300
+```
+
 نکته‌ها:
 
 * تنها سرویس `proxy` پورت عمومی دارد؛ `app` روی شبکه‌ی داخلی و پورت ۸۰۸۰ است.
 * کانتینر `app` با `read_only: true` و `cap_drop: ALL` و کاربر `node` اجرا می‌شود؛ تنها
-  volume `/data` قابل نوشتن است.
+  volume `/data` قابل نوشتن است. چون ریشهٔ سایت فقط‌خواندنی است، `assets/js/runtime-config.js`
+  از محیط زنده سرو می‌شود (`no-store`) و بازنویسی فایل‌های HTML در کانتینر انجام نمی‌شود؛
+  به همین دلیل باید `SITE_URL`/`FESTIVAL_BASE_URL` را به‌عنوان آرگومان بیلد هم بدهید تا
+  لینک‌های بدون جاوااسکریپت هم درست باشند.
+* تصویر داکر چندمرحله‌ای است: مرحلهٔ بیلد `src/`, `tools/`, `shared/` را می‌بیند، مرحلهٔ نهایی فقط
+  سایت ساخته‌شده + `server/` + `shared/` را دارد (بدون تست، داکیومنت و `node_modules`).
+* اگر کنسول را نمی‌خواهید، `ADMIN_PASSWORD_HASH` را خالی بگذارید؛ صفحهٔ `/admin.html` پیام
+  «فعال نشده» و لینک سامانهٔ جشنواره را نشان می‌دهد و API آن ۴۰۴ می‌دهد.
 * اگر DNS هنوز آماده نیست، در `deploy/Caddyfile` آدرس را موقتاً `:80` بگذارید (بدون TLS).
 * برای میزبانی فقط-ایستا (Liara) می‌توانید بدون API هم منتشر کنید؛ در آن حالت فرم‌ها پیام صریح
   «ثبت برخط فعال نیست» و مسیر واتساپ/تلفن را نشان می‌دهند.
@@ -146,12 +180,17 @@ docker run --rm -v resane123_requests:/data -v /var/backups/resane123:/backup al
 
 ## ۶. مدیریت درخواست‌های دریافتی (بدون پنل در سایت اصلی)
 
+راه اصلی: مرورگر → `https://stage.example.ir/admin.html` (جست‌وجو، فیلتر، تغییر وضعیت، تاریخچه).
+
+برای اتوماسیون/پایش:
+
 ```bash
-# شمارش و مشاهده‌ی آخرین درخواست‌ها (روی سرور، فقط با توکن)
+# فقط خواندن، با توکن
 curl -sS -H "Authorization: Bearer $ADMIN_TOKEN" https://stage.example.ir/api/requests?limit=20 | jq
 
-# یا مستقیم از فایل (داخل کانتینر)
+# مستقیم از فایل (سه فایل: ثبت‌ها، رویدادهای وضعیت، گزارش مدیریتی)
 docker compose exec app sh -c 'tail -n 20 /data/requests.ndjson | jq'
+docker compose exec app sh -c 'tail -n 20 /data/status-events.ndjson | jq'
 ```
 
 هر رکورد شامل `reference`, `kind`, `receivedAt`, `data` (شماره‌ی همراه نرمال‌شده) و برای
@@ -160,7 +199,8 @@ docker compose exec app sh -c 'tail -n 20 /data/requests.ndjson | jq'
 ## ۷. چک‌لیست پیش از عملیاتی شدن
 
 - [ ] `SITE_URL` و `FESTIVAL_BASE_URL` روی دامنه‌ی عملیاتی تنظیم و هر دو با HTTPS باز شوند.
-- [ ] `ADMIN_TOKEN` حداقل ۳۲ نویسه و جدا از استیجینگ.
+- [ ] `ADMIN_PASSWORD_HASH` برای دبیرخانه تنظیم، گذرواژه در جای امن نگه‌داری و `SESSION_SECRET` جدا از استیجینگ.
+- [ ] `ADMIN_TOKEN` (اگر استفاده می‌شود) حداقل ۳۲ نویسه و جدا از استیجینگ؛ به مرورگر داده نمی‌شود.
 - [ ] `APP_SECRET`, `ADMIN_PASSWORD`, `DATABASE_URL` عملیاتی فقط در `.env` سرور (دسترسی 600).
 - [ ] PostgreSQL هیچ پورت عمومی ندارد (`docker compose` پایگاه‌داده را expose نمی‌کند).
 - [ ] بکاپ خودکار تست بازیابی شده است (حداقل یک بار روی استیجینگ).
@@ -186,6 +226,7 @@ git checkout <commit-قبلی> && docker compose up -d --build
 | مورد | نیاز به |
 |---|---|
 | خرید VPS و دامنه | تصمیم و پرداخت شما (انجام نشده) |
+| `ADMIN_PASSWORD_HASH` و تحویل گذرواژه به دبیرخانه | تصمیم شما (تولید هش با `npm run admin:hash`) |
 | صدور گواهی TLS | دسترسی DNS و باز بودن پورت ۸۰/۴۴۳ |
 | ارسال پیامک OTP در Resane12 | کلید سرویس پیامکی (کاوه‌نگار/اس‌ام‌اس.آی‌آر) |
 | اطلاع‌رسانی درخواست‌ها به دبیرخانه | انتخاب کانال (ایمیل/پیامک/تلگرام) و اعتبارنامه |

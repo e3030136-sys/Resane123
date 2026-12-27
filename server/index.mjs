@@ -1,365 +1,156 @@
 #!/usr/bin/env node
 /**
- * Resane123 server — static site + the small public API used by the request forms.
+ * Resane123 server — static site + the small public API used by the request forms,
+ * plus a password-protected inbox for the secretariat.
  *
  * Deliberately dependency-free (Node built-ins only): it runs unchanged on an
- * IranServer VPS, in Docker, or locally, and it contains no user accounts — the
- * festival platform (Resane12) owns identity and authorisation.
+ * IranServer VPS, in Docker, or locally. It holds no user accounts — the festival
+ * platform (Resane12) owns identity and authorisation for participants and judges.
  *
  * Routes
- *   GET  /*                static files from the site root
- *   POST /api/requests     validated, rate-limited request form submission
- *   GET  /api/requests     list stored requests (Bearer ADMIN_TOKEN only)
- *   GET  /api/health       liveness/readiness probe
+ *   GET  /                        static site (strict allow-list of public files)
+ *   POST /api/requests            validated, rate-limited request submission
+ *   GET  /api/requests            legacy listing (Bearer ADMIN_TOKEN, read-only)
+ *   GET  /api/health              liveness/readiness probe
+ *   *    /api/admin/…             session-based request console (see routes/admin.mjs)
  */
 import { createServer } from "node:http";
 import { createReadStream } from "node:fs";
-import { appendFile, mkdir, readFile, stat } from "node:fs/promises";
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { stat } from "node:fs/promises";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { createGzip } from "node:zlib";
 import { pipeline } from "node:stream/promises";
-import { estimateEvent } from "../src/js/lib/tariffs.js";
+import { createHash, timingSafeEqual } from "node:crypto";
+import {
+  ADMIN_TOKEN,
+  APP_ENV,
+  DATA_DIR,
+  FESTIVAL_BASE_URL,
+  HOST,
+  PORT,
+  ROOT,
+  SITE_URL,
+  TRUST_PROXY_HOPS,
+  adminConfigured,
+  warnings,
+} from "./lib/config.mjs";
+import {
+  MIME,
+  SECURITY_HEADERS,
+  clientIp,
+  digits,
+  originAllowed,
+  readJsonBody,
+  sendError,
+  sendJson,
+  sendMethodNotAllowed,
+} from "./lib/http.mjs";
+import { log } from "./lib/log.mjs";
+import { createLimiter } from "./lib/security.mjs";
+import { FILES, createReference, readAll, saveRequest, statusIndex } from "./lib/store.mjs";
+import { validateSubmission } from "./lib/validation.mjs";
+import { estimateEvent } from "../shared/tariffs.mjs";
+import { handleAdmin } from "./routes/admin.mjs";
 
-const HERE = path.dirname(fileURLToPath(import.meta.url));
-const ROOT = path.resolve(process.env.SITE_ROOT ?? path.join(HERE, ".."));
-const DATA_DIR = path.resolve(process.env.DATA_DIR ?? path.join(ROOT, "data"));
-const STORE_FILE = path.join(DATA_DIR, "requests.ndjson");
-
-const PORT = Number(process.env.PORT ?? 8080);
-const HOST = process.env.HOST ?? "0.0.0.0";
-const ADMIN_TOKEN = process.env.ADMIN_TOKEN ?? "";
-const TRUST_PROXY_HOPS = Number(process.env.TRUST_PROXY_HOPS ?? 0);
-const MAX_BODY_BYTES = 16 * 1024;
 const STARTED_AT = Date.now();
+const submitLimiter = createLimiter({ windowMs: 10 * 60_000, max: 8, name: "submit" });
 
-const MIME = {
-  ".html": "text/html; charset=utf-8",
-  ".css": "text/css; charset=utf-8",
-  ".js": "text/javascript; charset=utf-8",
-  ".mjs": "text/javascript; charset=utf-8",
-  ".json": "application/json; charset=utf-8",
-  ".svg": "image/svg+xml",
-  ".webp": "image/webp",
-  ".png": "image/png",
-  ".jpg": "image/jpeg",
-  ".jpeg": "image/jpeg",
-  ".ico": "image/x-icon",
-  ".woff2": "font/woff2",
-  ".txt": "text/plain; charset=utf-8",
-  ".xml": "application/xml; charset=utf-8",
-  ".webmanifest": "application/manifest+json",
-};
+/* ------------------------------------------------------------------- storage */
 
-const SECURITY_HEADERS = {
-  "Content-Security-Policy": [
-    "default-src 'self'",
-    "script-src 'self'",
-    "style-src 'self'",
-    "img-src 'self' data:",
-    "font-src 'self'",
-    "connect-src 'self'",
-    "form-action 'self'",
-    "frame-ancestors 'none'",
-    "base-uri 'none'",
-    "object-src 'none'",
-  ].join("; "),
-  "X-Content-Type-Options": "nosniff",
-  "X-Frame-Options": "DENY",
-  "Referrer-Policy": "strict-origin-when-cross-origin",
-  "Permissions-Policy": "camera=(), microphone=(), geolocation=(), payment=()",
-  "Cross-Origin-Opener-Policy": "same-origin",
-  "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
-};
-
-/* ----------------------------------------------------------------- logging */
-
-const log = (level, event, fields = {}) => {
-  process.stdout.write(`${JSON.stringify({ ts: new Date().toISOString(), level, event, ...fields })}\n`);
-};
-
-/* -------------------------------------------------------------- rate limits */
-
-const buckets = new Map();
-const RATE_LIMIT = { windowMs: 10 * 60 * 1000, max: 8 };
-
-function rateLimit(key) {
-  const now = Date.now();
-  const bucket = buckets.get(key);
-  if (!bucket || now - bucket.start > RATE_LIMIT.windowMs) {
-    buckets.set(key, { start: now, count: 1 });
-    return { allowed: true, remaining: RATE_LIMIT.max - 1 };
+async function storeSubmission({ kind, record, request, ip }) {
+  const stored = {
+    reference: await createReference(),
+    kind,
+    receivedAt: new Date().toISOString(),
+    ip,
+    userAgent: (request.headers["user-agent"] ?? "").slice(0, 200),
+    page: record.page ?? "",
+    data: { ...record, mobile: record.mobile ? digits(record.mobile) : undefined },
+  };
+  if (kind === "mim-request") {
+    stored.estimate = estimateEvent({ orgType: record.orgType, format: record.format, participants: record.participants });
   }
-  bucket.count += 1;
-  return { allowed: bucket.count <= RATE_LIMIT.max, remaining: Math.max(0, RATE_LIMIT.max - bucket.count) };
+  await saveRequest(stored);
+  return stored;
 }
 
-setInterval(() => {
-  const now = Date.now();
-  for (const [key, bucket] of buckets) if (now - bucket.start > RATE_LIMIT.windowMs) buckets.delete(key);
-}, 5 * 60 * 1000).unref();
-
-/* ----------------------------------------------------------------- helpers */
-
-function clientIp(request) {
-  const socketIp = request.socket.remoteAddress ?? "unknown";
-  if (TRUST_PROXY_HOPS <= 0) return socketIp;
-  const header = String(request.headers["x-forwarded-for"] ?? "");
-  const hops = header
-    .split(",")
-    .map((part) => part.trim())
-    .filter(Boolean);
-  // Right-most entries are appended by the trusted proxies closest to us.
-  return hops[Math.max(0, hops.length - TRUST_PROXY_HOPS)] ?? socketIp;
-}
-
-function sendJson(response, status, payload, extraHeaders = {}) {
-  const body = Buffer.from(`${JSON.stringify(payload)}\n`, "utf8");
-  response.writeHead(status, {
-    ...SECURITY_HEADERS,
-    "Content-Type": MIME[".json"],
-    "Content-Length": body.length,
-    "Cache-Control": "no-store",
-    ...extraHeaders,
-  });
-  response.end(body);
-}
-
-function sendMethodNotAllowed(response, allow) {
-  sendJson(response, 405, { ok: false, error: "روش درخواست پشتیبانی نمی‌شود." }, { Allow: allow });
-}
-
-async function readJsonBody(request) {
-  let size = 0;
-  const chunks = [];
-  for await (const chunk of request) {
-    size += chunk.length;
-    if (size > MAX_BODY_BYTES) throw Object.assign(new Error("body too large"), { status: 413 });
-    chunks.push(chunk);
-  }
-  if (!chunks.length) return {};
-  try {
-    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
-  } catch {
-    throw Object.assign(new Error("invalid json"), { status: 400 });
-  }
-}
-
-/** Same-origin check for state-changing requests (defence in depth next to CSP). */
-function originAllowed(request) {
-  const origin = request.headers.origin;
-  if (!origin) return true; // same-origin fetch from older browsers / curl
-  try {
-    const originUrl = new URL(origin);
-    const host = request.headers.host;
-    if (host && originUrl.host === host) return true;
-    const extra = (process.env.ALLOWED_ORIGINS ?? "")
-      .split(",")
-      .map((value) => value.trim())
-      .filter(Boolean);
-    return extra.includes(originUrl.origin);
-  } catch {
-    return false;
-  }
-}
-
-const text = (value, max) => (typeof value === "string" ? value.trim().slice(0, max) : "");
-const digits = (value) => String(value ?? "").replace(/[۰-۹]/g, (d) => String("۰۱۲۳۴۵۶۷۸۹".indexOf(d))).replace(/[٠-٩]/g, (d) => String("٠١٢٣٤٥٦٧٨٩".indexOf(d))).replace(/\D/g, "");
-
-function normalizeMobile(value) {
-  const value2 = digits(value).replace(/^0098/, "0").replace(/^98/, "0");
-  return /^09\d{9}$/.test(value2) ? value2 : null;
-}
-
-const KINDS = {
-  "mim-request": {
-    required: ["orgType", "orgName", "city", "participants", "fullName", "role", "mobile", "eventDate", "startTime", "format"],
-    validate(record) {
-      const errors = {};
-      if (!normalizeMobile(record.mobile)) errors.mobile = "شماره همراه معتبر نیست.";
-      const participants = Number(digits(record.participants));
-      if (!Number.isInteger(participants) || participants < 1 || participants > 500) errors.participants = "تعداد شرکت‌کنندگان معتبر نیست.";
-      if (!["school", "mosque", "office", "company", "other"].includes(record.orgType)) errors.orgType = "نوع مجموعه معتبر نیست.";
-      if (!["in_person", "online"].includes(record.format)) errors.format = "شیوه برگزاری معتبر نیست.";
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(record.eventDate)) errors.eventDate = "تاریخ معتبر نیست.";
-      if (record.format === "in_person" && String(record.venue ?? "").trim().length < 5) errors.venue = "نشانی محل برگزاری لازم است.";
-      return errors;
-    },
-  },
-  "workshop-signup": {
-    required: ["workshop", "fullName", "mobile"],
-    validate(record) {
-      const errors = {};
-      if (!normalizeMobile(record.mobile)) errors.mobile = "شماره همراه معتبر نیست.";
-      if (String(record.workshop).trim().length < 3) errors.workshop = "عنوان دوره مشخص نیست.";
-      return errors;
-    },
-  },
-  "faeraneh-join": {
-    required: ["fullName", "mobile"],
-    validate(record) {
-      const errors = {};
-      if (!normalizeMobile(record.mobile)) errors.mobile = "شماره همراه معتبر نیست.";
-      return errors;
-    },
-  },
-  newsletter: {
-    required: ["mobile"],
-    validate(record) {
-      const errors = {};
-      if (!normalizeMobile(record.mobile)) errors.mobile = "شماره همراه معتبر نیست.";
-      return errors;
-    },
-  },
-  "library-order": {
-    required: ["item", "fullName", "mobile"],
-    validate(record) {
-      const errors = {};
-      if (!normalizeMobile(record.mobile)) errors.mobile = "شماره همراه معتبر نیست.";
-      return errors;
-    },
-  },
-};
-
-const ALLOWED_FIELDS = [
-  "kind", "orgType", "orgName", "city", "participants", "fullName", "role", "mobile", "email",
-  "eventDate", "startTime", "format", "venue", "message", "workshop", "item", "consent", "page",
-];
-
-function sanitize(payload) {
-  const record = {};
-  for (const field of ALLOWED_FIELDS) {
-    if (!(field in payload)) continue;
-    if (field === "participants") record[field] = Number(digits(payload[field]));
-    else if (field === "consent") record[field] = payload[field] === true || payload[field] === "on";
-    else record[field] = text(payload[field], field === "message" ? 1000 : 120);
-  }
-  return record;
-}
-
-function makeReference() {
-  // No personal data: time base36 + random suffix, e.g. RS-1K2M3-7QF.
-  const time = Date.now().toString(36).toUpperCase();
-  const random = randomBytes(3).toString("hex").toUpperCase();
-  return `RS-${time.slice(-5)}-${random}`;
-}
-
-async function storeRequest(record) {
-  await mkdir(DATA_DIR, { recursive: true, mode: 0o750 });
-  await appendFile(STORE_FILE, `${JSON.stringify(record)}\n`, { mode: 0o600 });
-}
-
-/* ----------------------------------------------------------------- API: POST */
+/* ------------------------------------------------------------------- handlers */
 
 async function handleCreateRequest(request, response) {
   if (request.method !== "POST") return sendMethodNotAllowed(response, "POST");
   if (!/^application\/json\b/i.test(String(request.headers["content-type"] ?? ""))) {
-    return sendJson(response, 415, { ok: false, error: "قالب درخواست باید JSON باشد." });
+    return sendError(response, 415, "قالب درخواست باید JSON باشد.");
   }
   if (!originAllowed(request)) {
     log("warn", "origin_rejected", { origin: request.headers.origin });
-    return sendJson(response, 403, { ok: false, error: "منبع درخواست مجاز نیست." });
+    return sendError(response, 403, "منبع درخواست مجاز نیست.");
   }
 
   const ip = clientIp(request);
-  const limit = rateLimit(ip);
+  const limit = submitLimiter.consume(ip);
   if (!limit.allowed) {
     log("warn", "rate_limited", { ip });
-    return sendJson(response, 429, { ok: false, error: "تعداد درخواست‌ها بیش از حد مجاز است." }, { "Retry-After": "600" });
+    return sendError(response, 429, "تعداد درخواست‌ها بیش از حد مجاز است.", { "Retry-After": String(limit.retryAfterSeconds) });
   }
 
   let payload;
   try {
     payload = await readJsonBody(request);
   } catch (error) {
-    return sendJson(response, error.status ?? 400, { ok: false, error: "داده ارسالی معتبر نیست." });
-  }
-  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
-    return sendJson(response, 400, { ok: false, error: "داده ارسالی معتبر نیست." });
+    return sendError(response, error.status ?? 400, "داده ارسالی معتبر نیست.");
   }
 
-  const kind = text(payload.kind, 40);
-  const schema = KINDS[kind];
-  if (!schema) return sendJson(response, 400, { ok: false, error: "نوع درخواست شناخته نشد." });
-
-  const record = sanitize(payload);
-  const missing = schema.required.filter((field) => record[field] === undefined || record[field] === "");
-  if (missing.length) {
-    return sendJson(response, 400, { ok: false, error: "تکمیل فیلدهای الزامی ضروری است.", fields: missing });
-  }
-  if (record.consent !== true) {
-    return sendJson(response, 400, { ok: false, error: "تأیید شرایط الزامی است." });
-  }
-  const errors = schema.validate(record);
-  if (Object.keys(errors).length) {
-    return sendJson(response, 400, { ok: false, error: "برخی فیلدها معتبر نیستند.", fields: errors });
+  const result = validateSubmission(payload);
+  if (result.error) {
+    return sendJson(response, result.status ?? 400, { ok: false, error: result.error, ...(result.fields ? { fields: result.fields } : {}) });
   }
 
-  const stored = {
-    reference: makeReference(),
-    kind,
-    receivedAt: new Date().toISOString(),
-    ip,
-    userAgent: text(request.headers["user-agent"], 200),
-    page: text(payload.page, 120),
-    data: { ...record, mobile: normalizeMobile(record.mobile) },
-  };
-  if (kind === "mim-request") {
-    stored.estimate = estimateEvent({ orgType: record.orgType, format: record.format, participants: record.participants });
-  }
-
+  let stored;
   try {
-    await storeRequest(stored);
+    stored = await storeSubmission({ kind: result.kind, record: result.record, request, ip });
   } catch (error) {
-    log("error", "store_failed", { message: error.message });
-    return sendJson(response, 503, { ok: false, error: "ثبت درخواست در حال حاضر ممکن نیست؛ لطفاً تلفنی یا در واتساپ پیام دهید." });
+    log("error", "store_failed", { message: error.message, code: error.code ?? null });
+    return sendError(response, 503, "ثبت درخواست در حال حاضر ممکن نیست؛ لطفاً تلفنی یا در واتساپ پیام دهید.");
   }
 
-  log("info", "request_created", { kind, reference: stored.reference });
+  log("info", "request_created", { kind: stored.kind, reference: stored.reference });
   return sendJson(response, 201, { ok: true, reference: stored.reference });
 }
 
-/* ------------------------------------------------------------------ API: GET */
-
-function constantTimeEqual(a, b) {
-  const left = createHash("sha256").update(String(a)).digest();
-  const right = createHash("sha256").update(String(b)).digest();
-  return timingSafeEqual(left, right);
-}
-
-async function handleListRequests(request, response) {
+/**
+ * Legacy read-only listing for automation (`Authorization: Bearer ADMIN_TOKEN`).
+ * The browser console uses /api/admin/* with a session instead.
+ */
+async function handleLegacyList(request, response) {
   if (request.method !== "GET") return sendMethodNotAllowed(response, "GET");
-  if (!ADMIN_TOKEN) return sendJson(response, 503, { ok: false, error: "ADMIN_TOKEN تنظیم نشده است." });
   const header = String(request.headers.authorization ?? "");
-  const token = header.startsWith("Bearer ") ? header.slice(7) : "";
-  if (!token || !constantTimeEqual(token, ADMIN_TOKEN)) return sendJson(response, 401, { ok: false, error: "دسترسی غیرمجاز." });
+  const bearer = header.startsWith("Bearer ") ? header.slice(7).trim() : "";
+  const equal = (a, b) => timingSafeEqual(createHash("sha256").update(String(a)).digest(), createHash("sha256").update(String(b)).digest());
+
+  if (!ADMIN_TOKEN) return sendError(response, 503, "ADMIN_TOKEN تنظیم نشده است.");
+  if (!bearer || !equal(bearer, ADMIN_TOKEN)) return sendError(response, 401, "دسترسی غیرمجاز.");
 
   const limit = Math.min(200, Math.max(1, Number(new URL(request.url, "http://local").searchParams.get("limit") ?? 50)));
   try {
-    const raw = await readFile(STORE_FILE, "utf8");
-    const items = raw
-      .split("\n")
-      .filter(Boolean)
-      .map((line) => {
-        try {
-          return JSON.parse(line);
-        } catch {
-          return null;
-        }
-      })
-      .filter(Boolean)
-      .slice(-limit)
-      .reverse();
-    return sendJson(response, 200, { ok: true, count: items.length, items });
+    const { items, corrupt } = await readAll(FILES.requests);
+    const { items: events } = await readAll(FILES.events);
+    const index = statusIndex(events);
+    const slice = items.slice(-limit).reverse().map((record) => ({ ...record, status: index.get(record.reference)?.status ?? "new" }));
+    return sendJson(response, 200, { ok: true, count: slice.length, corrupt, items: slice });
   } catch (error) {
-    if (error.code === "ENOENT") return sendJson(response, 200, { ok: true, count: 0, items: [] });
     log("error", "list_failed", { message: error.message });
-    return sendJson(response, 500, { ok: false, error: "خواندن درخواست‌ها ممکن نشد." });
+    return sendError(response, 500, "خواندن درخواست‌ها ممکن نشد.");
   }
 }
 
 /* --------------------------------------------------------------------- static */
+
+/** Only the built site is public: HTML pages at the root, robots/sitemap, and /assets. */
+function isPublicPath(pathname) {
+  if (pathname === "/") return true;
+  if (pathname.startsWith("/assets/")) return !pathname.includes("..") && !pathname.includes("\0");
+  return /^\/(?:[a-z0-9][a-z0-9-]*\.html|robots\.txt|sitemap\.xml)$/.test(pathname);
+}
 
 const cacheControlFor = (filePath) => {
   const ext = path.extname(filePath);
@@ -373,9 +164,7 @@ const cacheControlFor = (filePath) => {
 
 async function resolveStaticPath(urlPath) {
   const clean = decodeURIComponent(urlPath.split("?")[0]);
-  if (clean.includes("\0")) return null;
-  const relative = clean.replace(/^\/+/, "");
-  const candidate = path.resolve(ROOT, relative);
+  const candidate = path.resolve(ROOT, clean.replace(/^\/+/, ""));
   if (candidate !== ROOT && !candidate.startsWith(ROOT + path.sep)) return null;
   try {
     const info = await stat(candidate);
@@ -390,26 +179,56 @@ async function resolveStaticPath(urlPath) {
   }
 }
 
+/** Environment-driven runtime configuration, served even on a read-only filesystem. */
+function runtimeConfigScript() {
+  const config = {
+    festivalBaseUrl: FESTIVAL_BASE_URL,
+    siteUrl: SITE_URL,
+    apiBase: "/api",
+    environment: APP_ENV,
+  };
+  return `/* Served from the live environment by server/index.mjs */\nwindow.RESANE_CONFIG = ${JSON.stringify(config, null, 2)};\n`;
+}
+
 async function serveStatic(request, response) {
   if (request.method !== "GET" && request.method !== "HEAD") return sendMethodNotAllowed(response, "GET, HEAD");
   const url = new URL(request.url, "http://local");
-  // The API surface is not part of the static tree.
-  if (url.pathname.startsWith("/api/")) return sendJson(response, 404, { ok: false, error: "مسیر یافت نشد." });
-  if (url.pathname === "/data" || url.pathname.startsWith("/data/") || url.pathname.startsWith("/src/") || url.pathname.startsWith("/tools/")) {
-    return sendJson(response, 404, { ok: false, error: "مسیر یافت نشد." });
+
+  if (url.pathname === "/assets/js/runtime-config.js") {
+    const body = Buffer.from(runtimeConfigScript(), "utf8");
+    response.writeHead(200, {
+      ...SECURITY_HEADERS,
+      "Content-Type": MIME[".js"],
+      "Content-Length": body.length,
+      "Cache-Control": "no-store",
+    });
+    return response.end(request.method === "HEAD" ? undefined : body);
   }
 
-  let filePath = await resolveStaticPath(url.pathname === "/" ? "/index.html" : url.pathname);
-  let status = 200;
-  if (!filePath) {
-    filePath = path.join(ROOT, "404.html");
-    status = 404;
-    const fallback = await stat(filePath).catch(() => null);
-    if (!fallback?.isFile()) {
-      return sendJson(response, 404, { ok: false, error: "مسیر یافت نشد." });
-    }
+  if (url.pathname.startsWith("/api/")) return sendError(response, 404, "مسیر یافت نشد.");
+  if (!isPublicPath(url.pathname)) {
+    // Anything else (source, data, docs, dotfiles) does not exist as far as the web is concerned.
+    const notFound = path.join(ROOT, "404.html");
+    const info = await stat(notFound).catch(() => null);
+    if (!info?.isFile()) return sendError(response, 404, "مسیر یافت نشد.");
+    return sendStaticFile(request, response, notFound, 404);
   }
 
+  let filePath;
+  try {
+    filePath = await resolveStaticPath(url.pathname === "/" ? "/index.html" : url.pathname);
+  } catch {
+    filePath = null;
+  }
+  if (filePath) return sendStaticFile(request, response, filePath, 200);
+
+  const notFound = path.join(ROOT, "404.html");
+  const info = await stat(notFound).catch(() => null);
+  if (!info?.isFile()) return sendError(response, 404, "مسیر یافت نشد.");
+  return sendStaticFile(request, response, notFound, 404);
+}
+
+async function sendStaticFile(request, response, filePath, status) {
   const ext = path.extname(filePath).toLowerCase();
   const type = MIME[ext] ?? "application/octet-stream";
   const info = await stat(filePath);
@@ -420,6 +239,7 @@ async function serveStatic(request, response) {
     "Cache-Control": status === 404 ? "no-store" : cacheControlFor(filePath),
     ETag: etag,
     "Last-Modified": info.mtime.toUTCString(),
+    Vary: "Accept-Encoding",
   };
 
   if (request.headers["if-none-match"] === etag) {
@@ -430,7 +250,6 @@ async function serveStatic(request, response) {
   const compressible = /^(text\/|application\/(json|xml|javascript)|image\/svg)/.test(type) && info.size > 1024;
   const acceptsGzip = /\bgzip\b/.test(String(request.headers["accept-encoding"] ?? ""));
   if (compressible && acceptsGzip) headers["Content-Encoding"] = "gzip";
-  headers.Vary = "Accept-Encoding";
   if (!headers["Content-Encoding"]) headers["Content-Length"] = info.size;
   response.writeHead(status, headers);
   if (request.method === "HEAD") return response.end();
@@ -449,21 +268,17 @@ const server = createServer(async (request, response) => {
   try {
     if (url.pathname === "/api/health" || url.pathname === "/api/health/live") {
       if (request.method !== "GET") return sendMethodNotAllowed(response, "GET");
-      return sendJson(response, 200, {
-        ok: true,
-        status: "healthy",
-        uptimeSeconds: Math.round((Date.now() - STARTED_AT) / 1000),
-        storage: STORE_FILE,
-      });
+      return sendJson(response, 200, { ok: true, status: "healthy", uptimeSeconds: Math.round((Date.now() - STARTED_AT) / 1000) });
     }
+    if (url.pathname.startsWith("/api/admin/")) return await handleAdmin(request, response, url);
     if (url.pathname === "/api/requests") {
-      return request.method === "POST" ? await handleCreateRequest(request, response) : await handleListRequests(request, response);
+      return request.method === "POST" ? await handleCreateRequest(request, response) : await handleLegacyList(request, response);
     }
-    if (url.pathname.startsWith("/api/")) return sendJson(response, 404, { ok: false, error: "مسیر یافت نشد." });
+    if (url.pathname.startsWith("/api/")) return sendError(response, 404, "مسیر یافت نشد.");
     await serveStatic(request, response);
   } catch (error) {
     log("error", "unhandled", { message: error.message, path: url.pathname });
-    if (!response.headersSent) sendJson(response, 500, { ok: false, error: "خطای سرور." });
+    if (!response.headersSent) sendError(response, 500, "خطای سرور.");
     else response.destroy();
   } finally {
     log("info", "request", {
@@ -480,7 +295,17 @@ server.keepAliveTimeout = 65_000;
 server.headersTimeout = 70_000;
 
 server.listen(PORT, HOST, () => {
-  log("info", "server_started", { host: HOST, port: PORT, root: ROOT, dataDir: DATA_DIR, adminApi: Boolean(ADMIN_TOKEN) });
+  log("info", "server_started", {
+    host: HOST,
+    port: PORT,
+    root: ROOT,
+    dataDir: DATA_DIR,
+    env: APP_ENV,
+    proxyHops: TRUST_PROXY_HOPS,
+    requestConsole: adminConfigured,
+    automationApiEnabled: Boolean(ADMIN_TOKEN),
+  });
+  for (const warning of warnings) log("warn", "config_warning", { message: warning });
 });
 
 for (const signal of ["SIGTERM", "SIGINT"]) {
