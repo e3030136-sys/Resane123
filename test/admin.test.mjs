@@ -5,7 +5,7 @@
  */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { after, before, describe, test } from "node:test";
@@ -326,6 +326,61 @@ describe("status workflow over the API", () => {
     assert.equal(detail.record.terminal, false);
   });
 
+  test("notes shorter than three characters are refused by the API, not just by the console", async () => {
+    const created = await seed("newsletter", { mobile: "09120000009" });
+    assert.equal(created.status, 201);
+    const { reference } = await created.json();
+
+    const patch = (body) =>
+      fetch(`${base}/api/admin/requests/${reference}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json", Cookie: cookie, "x-csrf-token": csrf },
+        body: JSON.stringify(body),
+      });
+
+    for (const status of ["rejected", "follow_up"]) {
+      const shortNote = await patch({ status, note: "اب" });
+      assert.equal(shortNote.status, 422, `${status} needs a real note`);
+      assert.equal(shortNote.headers.get("x-transition-error"), "NOTE_TOO_SHORT");
+      assert.match((await shortNote.json()).error, /۳ نویسه/);
+    }
+
+    // Whitespace padding must not turn a two-letter note into a valid one.
+    const padded = await patch({ status: "follow_up", note: "   اب   " });
+    assert.equal(padded.status, 422);
+    assert.equal(padded.headers.get("x-transition-error"), "NOTE_TOO_SHORT");
+
+    const blank = await patch({ status: "rejected", note: "     " });
+    assert.equal(blank.status, 422);
+    assert.equal(blank.headers.get("x-transition-error"), "NOTE_REQUIRED");
+
+    const accepted = await patch({ status: "follow_up", note: "پیگیری" });
+    assert.equal(accepted.status, 200);
+    const acceptedBody = await accepted.json();
+    assert.equal(acceptedBody.auditPending, false, "a healthy write finishes its audit inline");
+    assert.equal(acceptedBody.record.status, "follow_up");
+
+    const rejected = await patch({ status: "rejected", note: "رد شد" });
+    assert.equal(rejected.status, 200);
+
+    const reopenTooShort = await patch({ status: "reviewing", reopen: true, note: "اب", expectedStatus: "rejected" });
+    assert.equal(reopenTooShort.status, 422);
+    assert.equal(reopenTooShort.headers.get("x-transition-error"), "NOTE_TOO_SHORT");
+
+    const reopened = await patch({ status: "reviewing", reopen: true, note: "بازگشایی", expectedStatus: "rejected" });
+    assert.equal(reopened.status, 200);
+    const reopenedBody = await reopened.json();
+    assert.equal(reopenedBody.history.at(-1).action, "reopened");
+    assert.equal(reopenedBody.record.status, "reviewing");
+
+    // None of the refused attempts may leave an audit line behind.
+    const audit = await (await adminFetch("/api/admin/audit?pageSize=200")).json();
+    const forReference = audit.items.filter((item) => item.reference === reference);
+    assert.equal(forReference.filter((item) => item.action === "status_changed").length, 2);
+    assert.equal(forReference.filter((item) => item.action === "status_reopened").length, 1);
+    assert.ok(forReference.every((item) => item.detail?.note === null || String(item.detail.note).length >= 3));
+  });
+
   test("a stale decision is rejected and the newer status survives", async () => {
     const reference = references[1];
     const fresh = await (await adminFetch(`/api/admin/requests/${reference}`)).json();
@@ -438,6 +493,7 @@ async function startServer(extraEnv) {
   if (!extraEnv.EXPECT_FAILURE) await waitForHealth(url).catch(() => {});
   return {
     base: url,
+    dataDir: directory,
     child,
     stderr: () => stderr,
     async waitForExit() {
@@ -562,6 +618,104 @@ describe("session lifetime and proxy trust", () => {
     });
     const payload = await (await adminFetch("/api/admin/requests?pageSize=1")).json();
     assert.equal(payload.items[0].ip, "127.0.0.1");
+  });
+});
+
+/* --------------------------------------------- audit durability over HTTP */
+
+describe("audit durability over HTTP", () => {
+  test("a failed audit write answers with the committed status and repairs itself", async () => {
+    const server = await startServer({ APP_ENV: "test" });
+    const auditFile = path.join(server.dataDir, "audit.ndjson");
+    try {
+      const login = await fetch(`${server.base}/api/admin/session`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ password: PASSWORD }),
+      });
+      assert.equal(login.status, 200);
+      const cookieValue = login.headers.get("set-cookie").split(";")[0];
+      const { csrf: token } = await login.json();
+
+      const created = await fetch(`${server.base}/api/requests`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ kind: "newsletter", mobile: "09127778899", consent: true }),
+      });
+      assert.equal(created.status, 201);
+      const { reference } = await created.json();
+      const auditReady = await readFile(auditFile, "utf8");
+      assert.ok(auditReady.includes("login"), "the login audit line exists before the fault");
+
+      // Fault injection: the audit file becomes read-only while events stay writable.
+      await chmod(auditFile, 0o444);
+      let response;
+      let body;
+      try {
+        response = await fetch(`${server.base}/api/admin/requests/${reference}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json", Cookie: cookieValue, "x-csrf-token": token },
+          body: JSON.stringify({ status: "reviewing", note: "بررسی آزمایشی" }),
+        });
+        body = await response.json();
+      } finally {
+        await chmod(auditFile, 0o600);
+      }
+
+      assert.equal(response.status, 200, "the committed change must not be reported as a failure");
+      assert.equal(body.auditPending, true, "the pending audit line must be disclosed");
+      assert.equal(body.record.status, "reviewing");
+
+      const detail = await (await fetch(`${server.base}/api/admin/requests/${reference}`, {
+        headers: { Cookie: cookieValue },
+      })).json();
+      assert.equal(detail.record.status, "reviewing", "the status survives a server restart by design");
+
+      // Reading the audit trail replays the journal and completes the missing line.
+      const audit = await (await fetch(`${server.base}/api/admin/audit?pageSize=100`, {
+        headers: { Cookie: cookieValue },
+      })).json();
+      const lines = audit.items.filter((item) => item.reference === reference && item.action === "status_changed");
+      assert.equal(lines.length, 1, "exactly one audit line is written by the replay");
+      assert.equal(lines[0].detail.to, "reviewing");
+      assert.equal(lines[0].actor, "دبیرخانه");
+
+      const second = await (await fetch(`${server.base}/api/admin/audit?pageSize=100`, {
+        headers: { Cookie: cookieValue },
+      })).json();
+      assert.equal(
+        second.items.filter((item) => item.reference === reference).length,
+        1,
+        "a second replay must not duplicate anything",
+      );
+
+      // Now the event log itself fails: nothing may be reported as changed.
+      const eventsFile = path.join(server.dataDir, "status-events.ndjson");
+      await chmod(eventsFile, 0o444);
+      let failure;
+      let failureBody;
+      try {
+        failure = await fetch(`${server.base}/api/admin/requests/${reference}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json", Cookie: cookieValue, "x-csrf-token": token },
+          body: JSON.stringify({ status: "approved", note: "تأیید آزمایشی" }),
+        });
+        failureBody = await failure.json();
+      } finally {
+        await chmod(eventsFile, 0o600);
+      }
+      assert.equal(failure.status, 503);
+      assert.equal(failure.headers.get("x-transition-error"), "STORE_WRITE_FAILED");
+      assert.match(failureBody.error, /هیچ تغییری ثبت نشد/);
+
+      const afterFailure = await (await fetch(`${server.base}/api/admin/requests/${reference}`, {
+        headers: { Cookie: cookieValue },
+      })).json();
+      assert.equal(afterFailure.record.status, "reviewing", "a failed write must not change the status");
+      assert.equal(afterFailure.history.length, 1);
+    } finally {
+      await server.stop();
+    }
   });
 });
 

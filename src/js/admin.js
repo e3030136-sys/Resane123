@@ -8,7 +8,7 @@
  * - Only transitions allowed by the server policy are offered, terminal requests
  *   can only be reopened explicitly, and destructive changes ask for confirmation.
  */
-import { formatJalaliDate, toPersianDigits } from "./lib/dates.js";
+import { formatJalaliDate, formatJalaliDateTime, toPersianDigits } from "./lib/dates.js";
 
 const KIND_LABELS = {
   "mim-request": "رویداد میم‌رسانه",
@@ -89,6 +89,13 @@ function setState(text, tone = "info") {
   node.className = `notice notice--${tone}`;
 }
 
+/** «آخرین به‌روزرسانی» so two managers can see how fresh their view is. */
+function setUpdated() {
+  const node = el("[data-console-updated]");
+  if (!node) return;
+  node.textContent = `آخرین به‌روزرسانی: ${formatJalaliDateTime(new Date().toISOString())}`;
+}
+
 function setNotice(text, tone = "warn") {
   const node = notice();
   if (!node) return;
@@ -118,19 +125,33 @@ function fieldError(name, message) {
 
 /* --------------------------------------------------------------- networking */
 
+/** A request that hangs must not freeze the console: 10s is plenty on any link. */
+const NETWORK_TIMEOUT_MS = 10_000;
+
+const NETWORK_MESSAGE = "ارتباط با سرور برقرار نشد. اتصال شبکه را بررسی کنید و دوباره تلاش کنید.";
+
+/**
+ * `status: 0` means the request never reached the server (offline, DNS, timeout).
+ * Callers translate it into a Persian message instead of guessing a state.
+ */
 async function api(pathname, { method = "GET", body } = {}) {
   const headers = { "Content-Type": "application/json" };
   if (state.csrf) headers["x-csrf-token"] = state.csrf;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), NETWORK_TIMEOUT_MS);
   let response;
   try {
     response = await fetch(pathname, {
       method,
       headers,
       credentials: "same-origin",
+      signal: controller.signal,
       body: body === undefined ? undefined : JSON.stringify(body),
     });
   } catch {
     return { status: 0, payload: null };
+  } finally {
+    clearTimeout(timer);
   }
   let payload = null;
   try {
@@ -341,7 +362,7 @@ function renderDetail(detail) {
   list.append(detailRow("کد پیگیری", record.reference));
   list.append(detailRow("نوع درخواست", KIND_LABELS[record.kind] ?? record.kind));
   list.append(detailRow("وضعیت کنونی", state.statuses[record.status] ?? record.status));
-  list.append(detailRow("زمان ثبت", formatJalaliDate(record.receivedAt)));
+  list.append(detailRow("زمان ثبت", formatJalaliDateTime(record.receivedAt)));
   for (const [key, label] of Object.entries(FIELD_LABELS)) {
     if (data[key] === undefined || data[key] === "" || data[key] === true) continue;
     list.append(detailRow(label, VALUE_LABELS[data[key]] ?? String(data[key])));
@@ -366,7 +387,7 @@ function renderDetail(detail) {
     }`;
     const meta = document.createElement("span");
     meta.className = "timeline__meta";
-    meta.textContent = `${formatJalaliDate(event.at)} — ${event.actor ?? NOTHING}`;
+    meta.textContent = `${formatJalaliDateTime(event.at)} — ${event.actor ?? NOTHING}`;
     item.append(head, meta);
     if (event.note) {
       const note = document.createElement("p");
@@ -394,6 +415,7 @@ async function loadRequests(page = state.page) {
   params.set("pageSize", "20");
 
   const { status, payload } = await api(`/api/admin/requests?${params.toString()}`);
+  if (status === 0) return setNotice(NETWORK_MESSAGE);
   if (status === 401) return showLogin("نشست شما بسته شده است. دوباره وارد شوید.");
   if (status === 404) return showFallback();
   if (status === 429) return setNotice("درخواست‌ها بیش از حد مجاز است. چند لحظه بعد دوباره تلاش کنید.");
@@ -404,6 +426,7 @@ async function loadRequests(page = state.page) {
   state.statuses = payload.statuses ?? state.statuses;
   renderRows(payload.items);
   renderPager(payload);
+  setUpdated();
   const corrupt = payload.corrupt?.requests ?? 0;
   setNotice(corrupt ? `${toPersianDigits(corrupt)} خط خراب در فایل ذخیره‌سازی نادیده گرفته شد.` : "", "info");
 }
@@ -415,9 +438,13 @@ async function loadStats() {
 
 async function openDetail(reference) {
   const { status, payload } = await api(`/api/admin/requests/${encodeURIComponent(reference)}`);
+  if (status === 0) return setNotice(NETWORK_MESSAGE);
   if (status === 401) return showLogin("نشست شما بسته شده است. دوباره وارد شوید.");
-  if (status === 404) return setNotice("این درخواست یافت نشد.", "warn");
-  if (status !== 200) return setNotice("نمایش جزئیات انجام نشد.");
+  if (status === 404) {
+    setNotice("این درخواست یافت نشد. ممکن است حذف شده باشد؛ فهرست را به‌روزرسانی کنید.", "warn");
+    return loadRequests(state.page);
+  }
+  if (status !== 200) return setNotice("نمایش جزئیات انجام نشد. دوباره تلاش کنید.");
   state.selected = reference;
   state.statuses = payload.statuses ?? state.statuses;
   renderDetail(payload);
@@ -451,7 +478,7 @@ async function loadAudit() {
               : entry.action;
     const meta = document.createElement("span");
     meta.className = "timeline__meta";
-    meta.textContent = `${formatJalaliDate(entry.at)} — ${entry.actor ?? NOTHING}`;
+    meta.textContent = `${formatJalaliDateTime(entry.at)} — ${entry.actor ?? NOTHING}`;
     item.append(head, meta);
     list.append(item);
   }
@@ -528,18 +555,29 @@ async function submitStatus() {
     state.policy = payload.policy ?? state.policy;
     renderDetail(payload);
     await Promise.all([loadRequests(state.page), loadStats()]);
+    if (payload.auditPending) {
+      // The status is committed; only its audit line is still being written.
+      setNotice("وضعیت ثبت شد. ثبت رویداد در گزارش رویدادها با تأخیر تکمیل می‌شود.", "info");
+      return;
+    }
     setNotice(reopen ? "درخواست بازگشایی و در تاریخچه ثبت شد." : "وضعیت ثبت شد و در تاریخچه ماند.", "info");
     return;
   }
+  if (code === 0) return setNotice(NETWORK_MESSAGE);
   if (code === 401) return showLogin("نشست شما بسته شده است. دوباره وارد شوید.");
   if (code === 403) return setNotice("توکن امنیتی نشست معتبر نیست. صفحه را دوباره بارگذاری کنید.", "warn");
   if (code === 409 || code === 422) {
     const message = payload?.error ?? "این تغییر وضعیت مجاز نیست.";
     setNotice(message, "warn");
     fieldError("status", message);
-    await openDetail(state.selected); // refresh the allowed options from the server
+    // Someone else may have changed the request: reload both the detail and the list
+    // so the manager decides again on fresh data (the server rejects stale writes).
+    await Promise.all([openDetail(state.selected), loadRequests(state.page)]);
+    fieldError("status", message);
     return;
   }
+  if (code === 503) return setNotice(payload?.error ?? "ذخیره‌سازی در دسترس نیست؛ تغییری ثبت نشد. دوباره تلاش کنید.", "warn");
+  if (code === 429) return setNotice("درخواست‌ها بیش از حد مجاز است. چند لحظه بعد دوباره تلاش کنید.", "warn");
   setNotice("ثبت وضعیت انجام نشد. دوباره تلاش کنید.");
 }
 
@@ -580,7 +618,7 @@ el("[data-admin-login]")?.addEventListener("submit", async (event) => {
     return;
   }
   if (status === 404) return showFallback();
-  setState("ورود انجام نشد. اتصال شبکه را بررسی کنید.", "warn");
+  setState(NETWORK_MESSAGE, "warn");
 });
 
 el("[data-admin-logout]")?.addEventListener("click", async () => {
@@ -660,10 +698,20 @@ el(".console-audit")?.addEventListener("toggle", (event) => {
   if (event.currentTarget.open) loadAudit();
 });
 
+window.addEventListener("offline", () => {
+  setNotice("اتصال اینترنت قطع شد. پس از برقراری اتصال، فهرست را به‌روزرسانی کنید.", "warn");
+});
+
+window.addEventListener("online", () => {
+  if (!el("[data-console-app]") || el("[data-console-app]").hidden) return;
+  setNotice("اتصال برقرار شد؛ فهرست به‌روزرسانی شد.", "info");
+  loadRequests(state.page);
+});
+
 (async function init() {
   const { status, payload } = await api("/api/admin/session");
   if (status === 200 && payload?.ok) return showConsole(payload);
   if (status === 401) return showLogin("");
   if (status === 404) return showFallback();
-  setState("ارتباط با سرور برقرار نشد. اتصال اینترنت را بررسی کنید.", "warn");
+  setState(NETWORK_MESSAGE, "warn");
 })();

@@ -18,7 +18,7 @@ Persian, RTL, mobile-first, dependency-free front end, with a small server for t
 ```bash
 npm run build                    # renders src/ → repository root (index.html, assets/…)
 npm start                        # http://localhost:8080  (static + request API + console)
-npm test                         # 135 automated checks (unit, build, content/a11y, API, admin, deploy)
+npm test                         # 149 automated checks (unit, build, content/a11y, API, admin, deploy)
 npm run verify                   # build + test
 npm run admin:hash -- "pass"     # scrypt hash for the request-console password
 ```
@@ -126,6 +126,11 @@ search, filter (status, type, date), page through submissions, open one, and mov
   [`docs/STATUS-WORKFLOW.md`](docs/STATUS-WORKFLOW.md).
 * Concurrent decisions are safe: validation and append run inside a per-request critical section and
   the console sends `expectedStatus`, so a stale tab cannot overwrite a newer decision.
+* Status changes are journaled (`intent → event → audit → done`). The event append is the commit
+  point, so a failed audit write can never hide the real status: the API answers with the committed
+  status plus `auditPending: true` and the journal replay finishes the audit line exactly once.
+* Notes are validated on the server (`MIN_NOTE_LENGTH = 3` after trimming) for `rejected`,
+  `follow_up` and every reopen, so the console cannot be bypassed with a hand-written request.
 * Password is verified **server-side** (scrypt, 16k iterations); only a hash is stored in the env.
 * The browser gets an opaque `HttpOnly`, `SameSite=Strict`, HMAC-signed session cookie — never a
   token, never the password. Every `PATCH` needs the per-session CSRF token (`x-csrf-token`)
@@ -153,7 +158,7 @@ search, filter (status, type, date), page through submissions, open one, and mov
 ## Documentation
 
 * [`docs/API.md`](docs/API.md) — every endpoint, payload, status code and storage decision.
-* [`docs/STATUS-WORKFLOW.md`](docs/STATUS-WORKFLOW.md) — allowed status transitions, reopening and concurrency rules.
+* [`docs/STATUS-WORKFLOW.md`](docs/STATUS-WORKFLOW.md) — allowed status transitions, reopening, note rules and the durability journal.
 * [`docs/AUDIT.md`](docs/AUDIT.md) — what was inspected, every defect found, what was fixed, what remains.
 * [`docs/DESIGN.md`](docs/DESIGN.md) — design system, mobile-first rules, RTL notes.
 * [`docs/FESTIVAL-INTEGRATION.md`](docs/FESTIVAL-INTEGRATION.md) — the سامانه جشنوارهها section and its data file.

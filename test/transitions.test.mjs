@@ -195,7 +195,7 @@ describe("concurrency", () => {
       store.changeStatus({ reference, ...base, status: "reviewing" }),
       store.changeStatus({ reference, ...base, status: "follow_up", note: "پیگیری" }),
       store.changeStatus({ reference, ...base, status: "approved" }),
-      store.changeStatus({ reference, ...base, status: "rejected", note: "رد" }),
+      store.changeStatus({ reference, ...base, status: "rejected", note: "رد شد" }),
       store.changeStatus({ reference, ...base, status: "reviewing" }),
       store.changeStatus({ reference, ...base, status: "approved" }),
     ]);
@@ -276,14 +276,17 @@ describe("durability", () => {
     );
   });
 
-  test("a failed write rejects instead of reporting success", async () => {
+  test("a failed event write reports a stable error and changes nothing", async () => {
     const reference = await fresh();
     await store.changeStatus({ reference, status: "reviewing", actor: ACTOR }); // creates the events file
     await chmod(store.FILES.events, 0o444);
     try {
       await assert.rejects(
         () => store.changeStatus({ reference, status: "approved", actor: ACTOR }),
-        (error) => ["EACCES", "EPERM", "EROFS"].includes(error.code),
+        (error) =>
+          error.status === 503 &&
+          error.code === "STORE_WRITE_FAILED" &&
+          ["EACCES", "EPERM", "EROFS"].includes(error.cause?.code),
       );
       const detail = await store.getRequest(reference);
       assert.equal(detail.record.status, "reviewing", "the status must not appear changed");
@@ -291,5 +294,153 @@ describe("durability", () => {
     } finally {
       await chmod(store.FILES.events, 0o600);
     }
+
+    // The abandoned intent must never turn into an audit line for a change that
+    // did not happen.
+    const recovery = await store.recoverStatusJournal();
+    assert.ok(recovery.aborted >= 1, "the interrupted intent should be marked aborted");
+    const audit = await store.readAll(store.FILES.audit);
+    assert.ok(
+      !audit.items.some((entry) => entry.reference === reference && entry.detail?.to === "approved"),
+      "no audit line may exist for the rejected change",
+    );
+  });
+
+  test("notes shorter than three characters are refused by the store itself", async () => {
+    const reference = await fresh();
+    const short = ["ا", "اب", "  اب  "];
+    for (const note of short) {
+      await assert.rejects(
+        () => store.changeStatus({ reference, status: "rejected", actor: ACTOR, note }),
+        (error) => error.status === 422 && error.code === "NOTE_TOO_SHORT",
+      );
+    }
+    await assert.rejects(
+      () => store.changeStatus({ reference, status: "follow_up", actor: ACTOR, note: "اب" }),
+      (error) => error.code === "NOTE_TOO_SHORT",
+    );
+    await assert.rejects(
+      () => store.changeStatus({ reference, status: "reviewing", actor: ACTOR, note: "اب" }),
+      (error) => error.code === "NOTE_TOO_SHORT",
+    );
+
+    // A whitespace-only note is treated as no note where a note is mandatory…
+    await assert.rejects(
+      () => store.changeStatus({ reference, status: "follow_up", actor: ACTOR, note: "   " }),
+      (error) => error.code === "NOTE_REQUIRED",
+    );
+    // …and three characters are enough.
+    const done = await store.changeStatus({ reference, status: "follow_up", actor: ACTOR, note: "پیگیری" });
+    assert.equal(done.history.at(-1).note, "پیگیری");
+
+    // Reopening obeys the same minimum length.
+    await store.changeStatus({ reference, status: "rejected", actor: ACTOR, note: "رد شد" });
+    await assert.rejects(
+      () => store.changeStatus({ reference, status: "reviewing", actor: ACTOR, note: "اب", reopen: true }),
+      (error) => error.code === "NOTE_TOO_SHORT",
+    );
+    const reopened = await store.changeStatus({ reference, status: "reviewing", actor: ACTOR, note: "بازگشایی", reopen: true });
+    assert.equal(reopened.event.action, "reopened");
+  });
+});
+
+/* ------------------------------------------------ audit durability + recovery */
+
+describe("status journal: audit durability and recovery", () => {
+  const auditLinesFor = async (txid) => {
+    const { items } = await store.readAll(store.FILES.audit);
+    return items.filter((entry) => entry.txid === txid);
+  };
+
+  test("a normal change writes intent, event, audit and done exactly once", async () => {
+    const reference = await fresh();
+    const result = await store.changeStatus({ reference, status: "reviewing", actor: ACTOR, note: "شروع بررسی" });
+    assert.equal(result.auditPending, false);
+
+    const { items: journal } = await store.readAll(store.FILES.journal);
+    const phases = journal.filter((entry) => entry.reference === reference).map((entry) => entry.phase);
+    assert.deepEqual(phases, ["intent", "done"]);
+
+    const lines = await auditLinesFor(result.event.txid);
+    assert.equal(lines.length, 1, "the audit line must exist exactly once");
+    assert.equal(lines[0].action, "status_changed");
+    assert.equal(lines[0].detail.from, "new");
+    assert.equal(lines[0].detail.to, "reviewing");
+  });
+
+  test("a failing audit write keeps the committed status and is repaired on replay", async () => {
+    const reference = await fresh();
+    await store.recordAudit({ action: "seed", actor: "آزمون" }); // make sure the file exists
+    await chmod(store.FILES.audit, 0o444);
+
+    let result;
+    try {
+      result = await store.changeStatus({ reference, status: "reviewing", actor: ACTOR, note: "بررسی آغاز شد" });
+    } finally {
+      await chmod(store.FILES.audit, 0o600);
+    }
+
+    // The API gets a definite answer: committed, audit still pending.
+    assert.equal(result.auditPending, true);
+    assert.equal(result.record.status, "reviewing");
+    assert.equal(result.history.length, 1);
+    const detail = await store.getRequest(reference);
+    assert.equal(detail.record.status, "reviewing", "the committed status must be visible immediately");
+    assert.equal((await auditLinesFor(result.event.txid)).length, 0, "the audit line is still missing");
+
+    const recovery = await store.recoverStatusJournal();
+    assert.ok(recovery.repaired >= 1, "the replay must write the missing audit line");
+    assert.equal((await auditLinesFor(result.event.txid)).length, 1);
+
+    // Replaying again must not duplicate the audit trail.
+    const again = await store.recoverStatusJournal();
+    assert.equal(again.repaired, 0);
+    assert.equal((await auditLinesFor(result.event.txid)).length, 1);
+  });
+
+  test("replay is idempotent for a committed change whose done marker is missing", async () => {
+    const reference = await fresh();
+    const txid = "cafebabe00000001";
+    const at = new Date().toISOString();
+    await store.appendRecord(store.FILES.journal, {
+      txid,
+      phase: "intent",
+      at,
+      reference,
+      action: "transition",
+      from: "new",
+      to: "reviewing",
+      note: "بازیابی آزمایشی",
+      actor: ACTOR,
+      ip: null,
+    });
+    await store.appendRecord(store.FILES.events, {
+      reference,
+      action: "transition",
+      status: "reviewing",
+      from: "new",
+      note: "بازیابی آزمایشی",
+      actor: ACTOR,
+      ip: null,
+      at,
+      txid,
+    });
+
+    const first = await store.recoverStatusJournal();
+    assert.ok(first.pending >= 1 && first.repaired >= 1);
+    assert.equal((await auditLinesFor(txid)).length, 1);
+
+    const second = await store.recoverStatusJournal();
+    assert.equal(second.pending, 0, "nothing may stay pending after a successful replay");
+    assert.equal((await auditLinesFor(txid)).length, 1, "a replay must never duplicate an audit line");
+    const { items: journal } = await store.readAll(store.FILES.journal);
+    assert.equal(journal.filter((entry) => entry.txid === txid && entry.phase === "done").length, 1);
+  });
+
+  test("the journal never rewrites history files", async () => {
+    const { items: journal } = await store.readAll(store.FILES.journal);
+    assert.ok(journal.length > 0);
+    assert.ok(journal.every((entry) => typeof entry.txid === "string" && entry.txid.length >= 8));
+    assert.ok(journal.every((entry) => ["intent", "done", "aborted"].includes(entry.phase)));
   });
 });

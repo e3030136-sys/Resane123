@@ -1288,3 +1288,49 @@ html.is-locked {
   font-weight: 600;
   color: var(--gold-700);
 }
+
+/* --- console: freshness label, mobile hints, touch targets ---------------- */
+
+.console-updated {
+  margin: 0.15rem 0 0;
+  font-size: var(--fs-2xs);
+  color: var(--ink-500);
+}
+
+.table-hint {
+  display: none;
+  margin: 0 0 var(--space-2xs);
+  font-size: var(--fs-2xs);
+  color: var(--ink-500);
+}
+
+@media (max-width: 47.99rem) {
+  .table-hint {
+    display: block;
+  }
+
+  /* Comfortable tap targets on phones without changing the desktop layout. */
+  .console-bar__actions .btn,
+  .console-filters .btn-row .btn,
+  .pager .btn {
+    min-height: 2.75rem;
+  }
+
+  .console-filters .btn-row {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .table th,
+  .table td {
+    white-space: nowrap;
+  }
+
+  .detail-row dd {
+    text-align: start;
+  }
+
+  .timeline {
+    padding-inline-start: 1.25rem;
+  }
+}

@@ -10,6 +10,19 @@
  *   and a corrupted line cannot destroy earlier data.
  * - Reading tolerates damaged lines (they are counted and skipped) instead of
  *   failing the whole listing.
+ * - A status change touches two files (the event log and the audit trail). Two
+ *   separate appends can never be truly atomic on a filesystem, so the change is
+ *   wrapped in a small write-ahead journal (`status-journal.ndjson`):
+ *
+ *       intent → event (commit point) → audit → done
+ *
+ *   The event append is the commit point: once it is on disk the new status is
+ *   the truth and the API reports exactly that status. If the audit append then
+ *   fails, the API answers 200 with `auditPending: true` (never a made-up state)
+ *   and `recoverStatusJournal()` finishes the audit entry later — from the
+ *   journal only, keyed by `txid`, so a replay can never duplicate it. If the
+ *   event append fails, the intent is marked `aborted` on recovery and no audit
+ *   line is ever written for a change that did not happen.
  * - One writer process per DATA_DIR is assumed; the queue makes concurrent
  *   requests inside that process safe. See docs/QA-REPORT.md.
  */
@@ -60,11 +73,20 @@ export const REOPEN_TARGET = "reviewing";
 /** A note is mandatory for these transitions so the trail explains itself. */
 export const NOTE_REQUIRED = new Set(["rejected", "follow_up"]);
 
+/**
+ * Minimum length (after trimming) of a note that is stored. Enforced in the store
+ * itself, so no HTTP client can bypass the console's validation.
+ */
+export const MIN_NOTE_LENGTH = 3;
+
 export const allowedTransitions = (from) => TRANSITIONS[from] ?? [];
 export const isTerminal = (status) => TERMINAL_STATUSES.has(status);
 
 /** Error with an HTTP status and a stable code the API layer translates. */
-const storeError = (status, code) => Object.assign(new Error(code), { status, code });
+const storeError = (status, code, cause) => Object.assign(new Error(code), { status, code, cause });
+
+/** Every on-disk failure is reported as one stable code the API can translate. */
+const writeError = (cause) => storeError(503, "STORE_WRITE_FAILED", cause);
 
 /* ------------------------------------------------- per-request serialisation */
 
@@ -93,6 +115,7 @@ export const FILES = {
   requests: path.join(DATA_DIR, "requests.ndjson"),
   events: path.join(DATA_DIR, "status-events.ndjson"),
   audit: path.join(DATA_DIR, "audit.ndjson"),
+  journal: path.join(DATA_DIR, "status-journal.ndjson"),
 };
 
 /* ------------------------------------------------------------- write queue */
@@ -265,14 +288,92 @@ export async function getRequest(reference) {
 
 /* ------------------------------------------------------------------- audit */
 
-export async function recordAudit({ action, actor = "system", reference = null, ip = null, detail = null }) {
-  await appendRecord(FILES.audit, {
+export async function recordAudit({ action, actor = "system", reference = null, ip = null, detail = null, txid = null }) {
+  const entry = {
     at: new Date().toISOString(),
     action,
     actor,
     reference,
     ip,
     detail,
+  };
+  // Status changes carry their journal id so a replay can detect an existing line.
+  if (txid) entry.txid = txid;
+  await appendRecord(FILES.audit, entry);
+}
+
+const AUDIT_ACTION = { transition: "status_changed", reopened: "status_reopened" };
+
+const statusAuditEntry = (tx) => ({
+  action: AUDIT_ACTION[tx.action] ?? "status_changed",
+  actor: tx.actor,
+  reference: tx.reference,
+  ip: tx.ip ?? null,
+  detail: { from: tx.from, to: tx.to, note: tx.note || null },
+  txid: tx.txid,
+});
+
+async function auditEntryExists(txid) {
+  const { items } = await readAll(FILES.audit);
+  return items.some((item) => item?.txid === txid);
+}
+
+/**
+ * Writes the audit line of a committed status change exactly once.
+ * Returns false when the line was already present (safe replay after a crash).
+ */
+async function writeStatusAudit(tx) {
+  if (await auditEntryExists(tx.txid)) return false;
+  await recordAudit({ ...statusAuditEntry(tx), txid: tx.txid });
+  return true;
+}
+
+/**
+ * Finishes or discards status changes that were interrupted between the intent
+ * and the commit marker (crash, disk full, read-only audit file).
+ *
+ * - event present   → the change happened: write the missing audit line, then `done`
+ * - event missing   → the change never happened: mark the intent `aborted`, no audit
+ *
+ * Idempotent: every step is keyed by `txid`, so running it repeatedly (at boot and
+ * after a failed write) never duplicates an audit entry.
+ */
+export async function recoverStatusJournal() {
+  return withLock("status-journal", async () => {
+    const [{ items: journal }, { items: events }] = await Promise.all([
+      readAll(FILES.journal),
+      readAll(FILES.events),
+    ]);
+    const settled = new Set();
+    const intents = new Map();
+    for (const entry of journal) {
+      if (!entry?.txid) continue;
+      if (entry.phase === "intent") intents.set(entry.txid, entry);
+      else if (entry.phase === "done" || entry.phase === "aborted") settled.add(entry.txid);
+    }
+    const committed = new Set(events.map((event) => event?.txid).filter(Boolean));
+    const result = { pending: 0, repaired: 0, aborted: 0, failed: 0 };
+    for (const [txid, tx] of intents) {
+      if (settled.has(txid)) continue;
+      result.pending += 1;
+      try {
+        if (!committed.has(txid)) {
+          await appendRecord(FILES.journal, { txid, phase: "aborted", reference: tx.reference, at: new Date().toISOString() });
+          result.aborted += 1;
+          continue;
+        }
+        if (!(await auditEntryExists(txid))) {
+          await recordAudit({ ...statusAuditEntry(tx), txid });
+          result.repaired += 1;
+        }
+        await appendRecord(FILES.journal, { txid, phase: "done", reference: tx.reference, at: new Date().toISOString() });
+      } catch {
+        // Still failing (e.g. the audit file is read-only): leave it pending and
+        // try again on the next call. Nothing is claimed as repaired.
+        result.failed += 1;
+      }
+    }
+    return result;
   });
 }
 
@@ -294,14 +395,24 @@ export async function listAudit({ page = 1, pageSize = 50 } = {}) {
  * `expectedStatus` is optimistic concurrency control: when the caller states the
  * status it based its decision on and the request has moved on since, the change
  * is refused (409 STALE) instead of overwriting someone else's decision.
- * @returns {Promise<{event: object, record: object, history: object[]}>}
+ *
+ * Write path (see the file header): intent → event → audit → done.
+ * The event append is the commit point, so the returned status is always the
+ * status that is actually on disk. A failure before the commit changes nothing
+ * (503 STORE_WRITE_FAILED); a failure after it is repaired by
+ * `recoverStatusJournal()` and reported as `auditPending: true` — never as an
+ * unknown or invented status.
+ *
+ * @returns {Promise<{event: object, record: object, history: object[], auditPending: boolean}>}
  */
 export async function changeStatus({ reference, status, note = "", actor, ip = null, reopen = false, expectedStatus = null }) {
   if (!STATUS_KEYS.includes(status)) throw storeError(422, "INVALID_STATUS");
   if (!String(actor ?? "").trim()) throw storeError(500, "MISSING_ACTOR");
 
   const cleanNote = String(note ?? "").trim().slice(0, 500);
+  // Server-side note rules: the console is a convenience, this is the authority.
   if ((NOTE_REQUIRED.has(status) || reopen) && !cleanNote) throw storeError(422, "NOTE_REQUIRED");
+  if (cleanNote && cleanNote.length < MIN_NOTE_LENGTH) throw storeError(422, "NOTE_TOO_SHORT");
 
   return withLock(`request:${reference}`, async () => {
     const current = await getRequest(reference); // read inside the lock
@@ -320,28 +431,54 @@ export async function changeStatus({ reference, status, note = "", actor, ip = n
       throw storeError(422, "INVALID_TRANSITION");
     }
 
-    const event = {
-      reference,
-      action,
-      status,
-      from,
-      note: cleanNote,
-      actor,
-      ip,
-      at: new Date().toISOString(),
-    };
-    // Durable append; a write failure rejects here and no success is reported.
-    await appendRecord(FILES.events, event);
-    await recordAudit({
-      action: action === "reopened" ? "status_reopened" : "status_changed",
-      actor,
-      reference,
-      ip,
-      detail: { from, to: status, note: cleanNote || null },
-    });
+    const txid = randomBytes(8).toString("hex");
+    const at = new Date().toISOString();
+    const intent = { txid, phase: "intent", at, reference, action, from, to: status, note: cleanNote, actor, ip };
 
-    const detail = await getRequest(reference);
-    return { event, record: detail.record, history: detail.history };
+    // 1. Intent: without it a half-written change could not be repaired later.
+    try {
+      await appendRecord(FILES.journal, intent);
+    } catch (error) {
+      throw writeError(error);
+    }
+
+    // 2. Commit point: after this line the new status is the truth.
+    const event = { reference, action, status, from, note: cleanNote, actor, ip, at, txid };
+    try {
+      await appendRecord(FILES.events, event);
+    } catch (error) {
+      // The intent stays without an event; recovery marks it "aborted" and no
+      // audit line is ever written for a change that did not happen.
+      throw writeError(error);
+    }
+
+    // 3. Audit + completion marker. Failures here never undo or hide the commit:
+    //    they are reported as pending and repaired by the journal replay.
+    let auditPending = false;
+    try {
+      await writeStatusAudit(intent);
+      await appendRecord(FILES.journal, { txid, phase: "done", reference, at: new Date().toISOString() });
+    } catch {
+      auditPending = true;
+    }
+
+    // 4. Answer with the real on-disk state. If the follow-up read fails we still
+    //    describe exactly what was committed instead of returning a 500 for a
+    //    change that did happen.
+    let detail = null;
+    try {
+      detail = await getRequest(reference);
+    } catch {
+      detail = null;
+    }
+    const record = detail?.record ?? {
+      ...current.record,
+      status,
+      statusLabel: STATUSES[status],
+      statusChangedAt: event.at,
+    };
+    const history = detail?.history ?? [...current.history, event];
+    return { event, record, history, auditPending };
   });
 }
 

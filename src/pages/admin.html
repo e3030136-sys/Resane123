@@ -57,7 +57,10 @@
 
       <section data-console-app hidden aria-labelledby="inbox-title">
         <div class="console-bar">
-          <h2 id="inbox-title" class="console-bar__title">درخواست‌ها</h2>
+          <div>
+            <h2 id="inbox-title" class="console-bar__title">درخواست‌ها</h2>
+            <p class="console-updated" data-console-updated role="status" aria-live="polite"></p>
+          </div>
           <div class="console-bar__actions">
             <button class="btn btn--ghost btn--sm" type="button" data-admin-refresh>به‌روزرسانی</button>
             <button class="btn btn--outline btn--sm" type="button" data-admin-logout>خروج</button>
@@ -102,6 +105,7 @@
 
         <p class="notice notice--warn" data-console-notice hidden role="status" aria-live="polite"></p>
 
+        <p class="table-hint">جدول را برای دیدن همه ستون‌ها افقی بکشید.</p>
         <div class="table-wrap">
           <table class="table">
             <caption class="visually-hidden">فهرست درخواست‌های ثبت‌شده</caption>
@@ -141,8 +145,8 @@
             </div>
             <div class="field">
               <label for="status-note">توضیح برای تاریخچه</label>
-              <textarea id="status-note" name="note" rows="3" maxlength="500" placeholder="برای «رد شده»، «نیازمند پیگیری» و بازگشایی الزامی است." aria-describedby="status-note-hint"></textarea>
-              <p class="field-hint" id="status-note-hint">این متن همراه نام شما و زمان در تاریخچه درخواست می‌ماند.</p>
+              <textarea id="status-note" name="note" rows="3" maxlength="500" placeholder="برای «رد شده»، «نیازمند پیگیری» و بازگشایی الزامی است (حداقل ۳ نویسه)." aria-describedby="status-note-hint"></textarea>
+              <p class="field-hint" id="status-note-hint">حداقل ۳ نویسه پس از حذف فاصله‌های اضافی. این متن همراه نام شما و زمان در تاریخچه درخواست می‌ماند.</p>
               <p class="field__error" data-error-for="note" role="alert"></p>
             </div>
             <div class="confirm" data-confirm hidden role="group" aria-labelledby="confirm-title">

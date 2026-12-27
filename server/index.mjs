@@ -48,7 +48,7 @@ import {
 } from "./lib/http.mjs";
 import { log } from "./lib/log.mjs";
 import { createLimiter } from "./lib/security.mjs";
-import { FILES, createReference, readAll, saveRequest, statusIndex } from "./lib/store.mjs";
+import { FILES, createReference, readAll, recoverStatusJournal, saveRequest, statusIndex } from "./lib/store.mjs";
 import { validateSubmission } from "./lib/validation.mjs";
 import { estimateEvent } from "../shared/tariffs.mjs";
 import { handleAdmin } from "./routes/admin.mjs";
@@ -301,6 +301,15 @@ try {
   log("error", "config_invalid", { message: error.message });
   for (const line of error.failures ?? []) process.stderr.write(`[config] ${line}\n`);
   process.exit(1);
+}
+
+// Finish any status change that was interrupted after its commit point (a crash or
+// a temporarily unwritable audit file) before the first request is served.
+try {
+  const recovery = await recoverStatusJournal();
+  if (recovery.pending) log("warn", "status_journal_recovered", recovery);
+} catch (error) {
+  log("warn", "status_journal_recovery_failed", { message: error.message });
 }
 
 server.listen(PORT, HOST, () => {

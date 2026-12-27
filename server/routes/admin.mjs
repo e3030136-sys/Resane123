@@ -44,6 +44,7 @@ import {
   listAudit,
   listRequests,
   recordAudit,
+  recoverStatusJournal,
   stats,
 } from "../lib/store.mjs";
 
@@ -82,6 +83,8 @@ const TRANSITIONS_FOR_UI = Object.fromEntries(STATUS_KEYS.map((key) => [key, all
 const TRANSITION_MESSAGES = {
   INVALID_STATUS: ["وضعیت ارسالی شناخته نشد.", 422],
   NOTE_REQUIRED: ["برای این وضعیت، ثبت توضیح الزامی است (رد شده، نیازمند پیگیری و بازگشایی).", 422],
+  NOTE_TOO_SHORT: ["توضیح باید پس از حذف فاصله‌های اضافی حداقل ۳ نویسه باشد.", 422],
+  STORE_WRITE_FAILED: ["ذخیره‌سازی انجام نشد؛ هیچ تغییری ثبت نشد. چند لحظه بعد دوباره تلاش کنید.", 503],
   INVALID_TRANSITION: ["این تغییر وضعیت مجاز نیست. گزینه‌های مجاز از وضعیت فعلی در فهرست مشخص شده‌اند.", 422],
   INVALID_REOPEN_TARGET: ["بازگشایی فقط به وضعیت «در حال بررسی» ممکن است.", 422],
   TERMINAL: ["این درخواست بسته شده است؛ برای تغییر، ابتدا آن را به‌صورت رسمی بازگشایی کنید.", 409],
@@ -243,12 +246,18 @@ export async function handleAdmin(request, response, url) {
           status: result.event.status,
           actor: auth.actor,
         });
+        if (result.auditPending) {
+          // The status is committed and durable; only the audit line lags behind.
+          // The client is told the truth and the journal replay repairs it.
+          log("warn", "status_audit_pending", { reference, txid: result.event.txid });
+        }
         return sendJson(response, 200, {
           ok: true,
           statuses: STATUSES,
           policy: TRANSITIONS_FOR_UI,
           record: withPolicy(result.record),
           history: result.history,
+          auditPending: result.auditPending === true,
         });
       } catch (error) {
         return transitionError(response, error);
@@ -261,6 +270,8 @@ export async function handleAdmin(request, response, url) {
   if (pathname === "/api/admin/audit") {
     if (request.method !== "GET") return sendMethodNotAllowed(response, "GET");
     if (auth.kind !== "session") return sendError(response, 403, "مشاهده گزارش رویدادها فقط با نشست مدیریتی مجاز است.");
+    // Finish any audit line left pending by a failed write before showing the trail.
+    await recoverStatusJournal().catch(() => {});
     const result = await listAudit({
       page: Number(searchParams.get("page") ?? 1),
       pageSize: Number(searchParams.get("pageSize") ?? 50),
