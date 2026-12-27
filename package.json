@@ -28,7 +28,7 @@
   "homepage": "https://github.com/e3030136-sys/Resane123#readme",
   "devDependencies": {
     "@fontsource-variable/vazirmatn": "^5.3.1",
-    "node-html-parser": "^6.1.13"
+    "node-html-parser": "^9.0.23"
   },
   "type": "module",
   "private": true
