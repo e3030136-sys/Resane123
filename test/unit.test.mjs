@@ -3,13 +3,14 @@ import { test } from "node:test";
 import {
   festivalStatus,
   formatJalaliDate,
+  formatJalaliDateTime,
   formatMoney,
   normalizeMobile,
   remainingLabel,
   toAsciiDigits,
   toPersianDigits,
 } from "../src/js/lib/dates.js";
-import { estimateEvent, TARIFFS } from "../src/js/lib/tariffs.js";
+import { estimateEvent, TARIFFS } from "../shared/tariffs.mjs";
 
 test("digit helpers convert between Persian and ASCII", () => {
   assert.equal(toPersianDigits("1404"), "۱۴۰۴");
@@ -34,6 +35,17 @@ test("jalali formatting accepts ISO dates and rejects junk", () => {
   assert.match(formatJalaliDate("2026-01-01T00:00:00Z"), /۱۴۰۴/);
   assert.equal(formatJalaliDate("not-a-date"), "");
   assert.equal(formatJalaliDate(null), "");
+});
+
+test("jalali date and time use the Iranian timezone and Persian digits", () => {
+  // 10:30 UTC is 14:00 in Tehran, ۶ دی ۱۴۰۵ — the same wall clock for every manager.
+  assert.equal(formatJalaliDateTime("2026-12-27T10:30:00Z"), "۶ دی ۱۴۰۵، ساعت ۱۴:۰۰");
+  assert.equal(formatJalaliDateTime("2026-03-21T00:30:00Z"), "۱ فروردین ۱۴۰۵، ساعت ۰۴:۰۰");
+  assert.match(formatJalaliDateTime("2026-01-01T00:00:00Z"), /ساعت/);
+  assert.equal(formatJalaliDateTime("not-a-date"), "");
+  assert.equal(formatJalaliDateTime(null), "");
+  // The console's date column keeps the day, without the clock.
+  assert.equal(formatJalaliDate("2026-12-27T10:30:00Z"), "۶ دی ۱۴۰۵");
 });
 
 test("festival status is derived from real dates, never invented", () => {

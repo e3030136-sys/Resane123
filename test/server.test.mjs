@@ -38,7 +38,7 @@ before(async () => {
   base = `http://127.0.0.1:${port}`;
   child = spawn(process.execPath, ["server/index.mjs"], {
     cwd: ROOT,
-    env: { ...process.env, PORT: String(port), HOST: "127.0.0.1", DATA_DIR: dataDir, ADMIN_TOKEN: TOKEN, TRUST_PROXY_HOPS: "0" },
+    env: { ...process.env, PORT: String(port), HOST: "127.0.0.1", DATA_DIR: dataDir, ADMIN_TOKEN: TOKEN, TRUST_PROXY_HOPS: "0", APP_ENV: "test", SITE_URL: "" },
     stdio: ["ignore", "pipe", "pipe"],
   });
   child.stdout.setEncoding("utf8");
@@ -171,4 +171,68 @@ test("rate limiting protects the endpoint", async () => {
     }
   }
   assert.ok(sawTooMany, "expected the rate limiter to trigger");
+});
+
+/* ------------------------------------------------------- static allow-list */
+
+test("source, data, docs and dotfiles are never served", async () => {
+  const probes = [
+    "/server/index.mjs",
+    "/server/lib/store.mjs",
+    "/package.json",
+    "/package-lock.json",
+    "/.env.example",
+    "/.git/config",
+    "/docs/AUDIT.md",
+    "/test/server.test.mjs",
+    "/tools/build.mjs",
+    "/deploy/Caddyfile",
+    "/data/requests.ndjson",
+    "/src/data/site.json",
+    "/Dockerfile",
+    "/legacy/site-v1/index.html",
+  ];
+  for (const probe of probes) {
+    const response = await fetch(`${base}${probe}`);
+    assert.equal(response.status, 404, `${probe} must not be reachable`);
+    const body = await response.text();
+    assert.ok(!body.includes("ADMIN_TOKEN"), `${probe} must not leak configuration`);
+    assert.ok(!body.includes("root:"), `${probe} must not leak source code`);
+  }
+});
+
+test("the public site and its assets are still served", async () => {
+  for (const probe of ["/", "/index.html", "/festivals.html", "/assets/css/main.css", "/assets/images/favicon.svg", "/robots.txt", "/sitemap.xml"]) {
+    const response = await fetch(`${base}${probe}`);
+    assert.equal(response.status, 200, `${probe} must be served`);
+  }
+  const missing = await fetch(`${base}/no-such-page.html`);
+  assert.equal(missing.status, 404);
+  assert.match(await missing.text(), /<!doctype html>/i, "unknown pages get the styled 404 page");
+});
+
+test("path traversal and encoded tricks are refused", async () => {
+  for (const probe of ["/../etc/passwd", "/assets/../../etc/passwd", "/assets/%2e%2e/%2e%2e/etc/passwd", "/assets/js/../../server/index.mjs"]) {
+    const response = await fetch(`${base}${probe}`, { redirect: "manual" });
+    assert.ok([400, 404].includes(response.status), `${probe} answered ${response.status}`);
+  }
+});
+
+test("the runtime config is generated from the live environment", async () => {
+  const response = await fetch(`${base}/assets/js/runtime-config.js`);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.match(response.headers.get("content-type"), /javascript/);
+  const body = await response.text();
+  assert.match(body, /window\.RESANE_CONFIG/);
+  assert.match(body, /"apiBase": "\/api"/);
+  assert.match(body, /"festivalBaseUrl": ""/, "an empty FESTIVAL_BASE_URL must stay empty, not become a broken host");
+});
+
+test("health never discloses filesystem paths", async () => {
+  const response = await fetch(`${base}/api/health`);
+  const body = await response.json();
+  assert.equal(body.ok, true);
+  assert.equal(body.storage, undefined);
+  assert.ok(!JSON.stringify(body).includes("/tmp/"));
 });

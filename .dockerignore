@@ -1,15 +1,24 @@
+# Everything the image does not need. `src`, `tools` and `shared` are required by
+# the build stage in the Dockerfile, so they must stay in the build context.
 .git
+.github
 .gitignore
+.dockerignore
 node_modules
 data
 tmp
 docs
 legacy
 test
-tools
-src
+integrations
+deploy/backup.sh
+deploy/restore.sh
+deploy/nginx.conf
+deploy/proxy_params_resane.conf
+deploy/Caddyfile
+deploy/resane123.service
 *.md
-.env
-.env.local
-!assets
 *.rar
+.env
+.env.*
+!.env.example

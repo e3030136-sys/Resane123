@@ -1804,6 +1804,225 @@ border-color: rgba(255, 255, 255, 0.28);
 .footer-cta .form-note {
 color: rgba(233, 244, 238, 0.6);
 }
+[hidden] {
+display: none !important;
+}
+.console-bar {
+display: flex;
+flex-wrap: wrap;
+align-items: center;
+justify-content: space-between;
+gap: var(--space-sm);
+margin-block: var(--space-lg) var(--space-sm);
+}
+.console-bar__title {
+margin: 0;
+font-size: var(--fs-h3);
+}
+.console-bar__actions {
+display: flex;
+flex-wrap: wrap;
+gap: var(--space-2xs);
+}
+.console-subtitle {
+margin-block: var(--space-md) var(--space-2xs);
+font-size: var(--fs-h3);
+}
+.status-chips {
+display: flex;
+flex-wrap: wrap;
+gap: var(--space-2xs);
+margin: 0 0 var(--space-sm);
+padding: 0;
+list-style: none;
+}
+.status-chips__item {
+display: inline-flex;
+align-items: center;
+gap: 0.4rem;
+padding: 0.35rem 0.6rem;
+border: 1px solid var(--line);
+border-radius: var(--radius-pill);
+background: var(--surface);
+font-size: var(--fs-xs);
+}
+.status-chips__count {
+font-variant-numeric: tabular-nums;
+font-weight: 700;
+color: var(--ink-800);
+}
+.badge {
+display: inline-block;
+padding: 0.2rem 0.55rem;
+border-radius: var(--radius-pill);
+border: 1px solid transparent;
+font-size: var(--fs-2xs);
+font-weight: 700;
+white-space: nowrap;
+}
+.badge--new {
+background: var(--surface-muted);
+border-color: var(--line-strong);
+color: var(--ink-700);
+}
+.badge--reviewing {
+background: var(--gold-100);
+border-color: var(--gold-200);
+color: var(--gold-700);
+}
+.badge--follow_up {
+background: var(--rose-50);
+border-color: var(--rose-200);
+color: var(--rose-700);
+}
+.badge--approved,
+.badge--completed {
+background: var(--green-100);
+border-color: var(--green-200);
+color: var(--green-800);
+}
+.badge--rejected {
+background: var(--rose-100);
+border-color: var(--rose-200);
+color: var(--rose-700);
+}
+.console-filters {
+display: grid;
+grid-template-columns: repeat(auto-fit, minmax(min(12rem, 100%), 1fr));
+gap: var(--space-sm);
+align-items: end;
+padding: var(--space-md);
+margin-block-end: var(--space-sm);
+border: 1px solid var(--line);
+border-radius: var(--radius-md);
+background: var(--surface-soft);
+}
+.console-filters .btn-row {
+grid-column: 1 / -1;
+}
+.table td.numeric,
+.table th.numeric {
+font-variant-numeric: tabular-nums;
+direction: ltr;
+text-align: right;
+unicode-bidi: isolate;
+}
+.pager {
+display: flex;
+flex-wrap: wrap;
+align-items: center;
+justify-content: center;
+gap: var(--space-2xs);
+margin-block: var(--space-sm);
+}
+.pager__label {
+font-size: var(--fs-xs);
+color: var(--ink-500);
+}
+.detail-list {
+display: grid;
+gap: 0.35rem;
+margin: 0 0 var(--space-md);
+}
+.detail-row {
+display: grid;
+grid-template-columns: minmax(8rem, 12rem) 1fr;
+gap: var(--space-2xs);
+padding-block: 0.35rem;
+border-block-end: 1px dashed var(--line);
+}
+.detail-row dt {
+font-size: var(--fs-xs);
+font-weight: 600;
+color: var(--ink-500);
+}
+.detail-row dd {
+margin: 0;
+overflow-wrap: anywhere;
+}
+.timeline {
+display: grid;
+gap: var(--space-2xs);
+margin: 0;
+padding-inline-start: 1.1rem;
+}
+.timeline li {
+display: grid;
+gap: 0.15rem;
+font-size: var(--fs-sm);
+}
+.timeline__meta {
+font-size: var(--fs-2xs);
+color: var(--ink-500);
+}
+.timeline__note {
+margin: 0;
+color: var(--ink-700);
+}
+.console-audit summary {
+cursor: pointer;
+font-weight: 700;
+}
+.console-audit[open] summary {
+margin-block-end: var(--space-sm);
+}
+@media (max-width: 47.99rem) {
+.detail-row {
+grid-template-columns: 1fr;
+}
+}
+.field-hint {
+margin: 0.3rem 0 0;
+font-size: var(--fs-2xs);
+color: var(--ink-500);
+}
+.confirm {
+padding: var(--space-sm);
+margin-block: var(--space-sm);
+border: 1px solid var(--gold-200);
+border-radius: var(--radius-sm);
+background: var(--gold-100);
+}
+.confirm__text {
+margin: 0 0 var(--space-2xs);
+font-weight: 600;
+color: var(--gold-700);
+}
+.console-updated {
+margin: 0.15rem 0 0;
+font-size: var(--fs-2xs);
+color: var(--ink-500);
+}
+.table-hint {
+display: none;
+margin: 0 0 var(--space-2xs);
+font-size: var(--fs-2xs);
+color: var(--ink-500);
+}
+@media (max-width: 47.99rem) {
+.table-hint {
+display: block;
+}
+.console-bar__actions .btn,
+.console-filters .btn-row .btn,
+.pager .btn {
+min-height: 2.75rem;
+}
+.console-filters .btn-row {
+display: grid;
+grid-template-columns: 1fr 1fr;
+}
+.table th,
+.table td {
+white-space: nowrap;
+}
+.detail-row dd {
+text-align: start;
+}
+.timeline {
+padding-inline-start: 1.25rem;
+}
+}
 .hero {
 position: relative;
 padding-block: clamp(1.75rem, 4vw, 3rem) clamp(2.25rem, 5vw, 3.75rem);

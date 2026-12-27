@@ -6,7 +6,7 @@ Persian, RTL, mobile-first, dependency-free front end, with a small server for t
 | | |
 |---|---|
 | **Front end** | Static HTML + one design-system stylesheet + ES modules (no framework, no CDN) |
-| **Server** | `server/index.mjs` — Node built-ins only: static files, `POST /api/requests`, `GET /api/health` |
+| **Server** | `server/index.mjs` — Node built-ins only: static files, public API, session-based request console |
 | **Festival platform** | Separate project (`e3030136-sys/Resane12`), linked through `FESTIVAL_BASE_URL` |
 | **Deployment** | Any static host (Liara), or Docker/nginx on an Iranian VPS — see `docs/DEPLOY-IRANSERVER.md` |
 | **Font** | Vazirmatn (OFL), self-hosted variable `woff2`, subset by `unicode-range` |
@@ -16,10 +16,18 @@ Persian, RTL, mobile-first, dependency-free front end, with a small server for t
 ## Quick start
 
 ```bash
-npm run build          # renders src/ → repository root (index.html, assets/…)
-npm start              # http://localhost:8080  (static + request API)
-npm test               # 41 automated checks: build, content/a11y, API, tariffs
-npm run verify         # build + test
+npm run build                    # renders src/ → repository root (index.html, assets/…)
+npm start                        # http://localhost:8080  (static + request API + console)
+npm test                         # 160 automated checks (unit, build, content/a11y, API, admin, deploy)
+npm run verify                   # build + test
+npm run admin:hash -- "pass"     # scrypt hash for the request-console password
+```
+
+To use the console locally:
+
+```bash
+export ADMIN_PASSWORD_HASH="$(npm run --silent admin:hash -- "یک گذرواژه بلند" | sed -n 's/^ADMIN_PASSWORD_HASH=//p')"
+npm start                        # → http://localhost:8080/admin.html
 ```
 
 `npm run build` requires nothing but Node 22. `.env` is optional for development;
@@ -32,14 +40,20 @@ src/
   pages/         page templates (<!--meta {…}--> front matter + shared partials)
   partials/      head, header/drawer, footer/bottom-nav, SVG icon sprite, scripts
   css/           01 tokens · 02 base · 03 layout · 04 components · 05 pages
-  js/            app.js (shell) · forms.js (API forms) · festivals/workshops/gallery/request
-  js/lib/        pure helpers (dates, digits, tariffs) — unit tested in Node
+  js/            app.js (shell) · forms.js (API forms) · admin.js (console) · festivals/workshops/…
+  js/lib/        browser helpers (dates, digits) — unit tested in Node
   data/          site.json · festivals.json · workshops.json · gallery.json
+shared/          tariffs.mjs — one price model for the browser bundle and the server
+server/
+  index.mjs      router + static allow-list
+  runtime.mjs    env → runtime config (read-only filesystem aware)
+  lib/           config · http · log · store (NDJSON) · security (sessions) · validation
+  routes/        admin.mjs (request console API)
 tools/           build.mjs (templating, hashing, sitemap) · render.mjs · screenshots.mjs (optional)
-server/          index.mjs (HTTP) · runtime.mjs (env → static config) · entrypoint
-test/            unit · build · content/accessibility · API
+scripts/         admin-password.mjs (scrypt hash generator)
+test/            unit · build · content/a11y · server/API · admin · store · deploy
 deploy/          Caddyfile · nginx.conf · systemd unit · backup/restore · entrypoint
-docs/            audit, design, festival integration, deployment, QA
+docs/            audit, design, API, festival integration, deployment, QA
 legacy/site-v1/  the original archive exactly as received (reference only, not served)
 ```
 
@@ -56,10 +70,19 @@ All environment-specific values come from variables (see `.env.example`):
 |---|---|---|
 | `FESTIVAL_BASE_URL` | Absolute URL of the festival platform (Resane12) | for real festival links |
 | `SITE_URL` | Public origin of this site (canonical, Open Graph, sitemap) | recommended |
-| `ADMIN_TOKEN` | Bearer token for `GET /api/requests` (≥32 random chars) | for the listing endpoint |
-| `DATA_DIR` | Where submitted forms are stored (NDJSON, mode 600) | default `./data` |
+| `ADMIN_PASSWORD_HASH` | scrypt hash for the request console (`npm run admin:hash`) | for the console |
+| `ADMIN_NAME` | Name shown in the audit trail | default `دبیرخانه` |
+| `SESSION_SECRET` | Optional HMAC key for session cookies (32+ bytes) | optional (derived otherwise) |
+| `SESSION_TTL_MINUTES` | Absolute session lifetime | default `480` |
+| `SESSION_IDLE_MINUTES` | Idle timeout | default `60` |
+| `APP_ENV` | `production` / `staging` / `development` / `test`; staging+production refuse to start without https + Secure cookies + a 32-char `SESSION_SECRET` | recommended |
+| `COOKIE_SECURE` | Force the Secure cookie flag | auto from `SITE_URL` |
+| `ADMIN_TOKEN` | Read-only bearer token for `GET /api/requests` (automation) | optional |
+| `DATA_DIR` | Where submissions, status events and the audit trail are stored | default `./data` |
+| `MAX_BODY_BYTES` | API body limit | default `16384` |
 | `TRUST_PROXY_HOPS` | Trusted reverse proxies in front of the app | default `1` in Docker |
 | `ALLOWED_ORIGINS` | Extra permitted origins for `POST /api/requests` | rarely needed |
+| `SITE_ROOT` | Root of the built site (set by the image to `/app`) | container only |
 
 `FESTIVAL_BASE_URL` is applied in three places so the artefact never contains a
 temporary deployment URL:
@@ -91,19 +114,54 @@ reference code (`RS-…`) returned to the user and written to the store.
 If the API is unreachable (e.g. static-only hosting), the UI says so explicitly and
 offers a prefilled WhatsApp/telephone fallback — it never fakes a success message.
 
+## Request console
+
+`/admin.html` is the secretariat's inbox for the public forms: login with a password, then
+search, filter (status, type, date), page through submissions, open one, and move it through
+«جدید → در حال بررسی → نیازمند پیگیری / تأیید شده / رد شده / تکمیل شده».
+
+* Status changes follow an explicit server-side policy (`new → reviewing → follow_up/approved/rejected`,
+  `approved → completed`); terminal requests (`rejected`, `completed`) can only be reopened explicitly
+  with a written reason, and every decision is append-only history — see
+  [`docs/STATUS-WORKFLOW.md`](docs/STATUS-WORKFLOW.md).
+* Concurrent decisions are safe: validation and append run inside a per-request critical section and
+  the console sends `expectedStatus`, so a stale tab cannot overwrite a newer decision.
+* Status transactions and the journal recovery pass share one FIFO reader/writer lock (transaction =
+  shared slot, recovery = exclusive slot), so recovery can never settle a transaction that is still
+  writing. No timeouts are involved and the lock order is fixed.
+* Status changes are journaled (`intent → event → audit → done`). The event append is the commit
+  point, so a failed audit write can never hide the real status: the API answers with the committed
+  status plus `auditPending: true` and the journal replay finishes the audit line exactly once.
+* Notes are validated on the server (`MIN_NOTE_LENGTH = 3` after trimming) for `rejected`,
+  `follow_up` and every reopen, so the console cannot be bypassed with a hand-written request.
+* Password is verified **server-side** (scrypt, 16k iterations); only a hash is stored in the env.
+* The browser gets an opaque `HttpOnly`, `SameSite=Strict`, HMAC-signed session cookie — never a
+  token, never the password. Every `PATCH` needs the per-session CSRF token (`x-csrf-token`)
+  and a same-origin request.
+* Five failed logins per IP per 15 minutes, `Retry-After` on lockout, and every attempt is audited.
+* `ADMIN_TOKEN` (if set) can only **read** the list; it cannot change status, and it is never
+  sent to the browser.
+* Status changes are append-only events, so history and the audit trail survive; nothing is
+  edited in place. See [`docs/API.md`](docs/API.md).
+
 ## Security posture
 
-* No accounts, no passwords, no sessions on this site — identity lives in Resane12.
+* No participant accounts on this site — identity and roles live in Resane12. The only
+  credential here is the secretariat console (hashed password + server-side session).
 * Static-first CSP (`script-src 'self'`, no `unsafe-inline`), `frame-ancestors 'none'`,
   `nosniff`, HSTS, referrer and permissions policies.
-* Path-traversal protection, `/data` and `/src` are unreachable over HTTP.
-* Request store is append-only NDJSON with `600` permissions, outside the web root.
+* Strict static allow-list: only root `*.html`, `robots.txt`, `sitemap.xml` and `/assets/**` are
+  served — sources, tests, docs, `.git`, `.env` and the data directory answer `404`.
+* Request store is append-only NDJSON with `600` permissions, outside the web root; every write is
+  `datasync`-ed before the API answers `201`.
 * Secrets only via environment variables; nothing is committed.
 * The previous client-side “admin panel” (localStorage) and the mock Shaparak payment
   gateway were removed — see `docs/AUDIT.md`.
 
 ## Documentation
 
+* [`docs/API.md`](docs/API.md) — every endpoint, payload, status code and storage decision.
+* [`docs/STATUS-WORKFLOW.md`](docs/STATUS-WORKFLOW.md) — allowed status transitions, reopening, note rules and the durability journal.
 * [`docs/AUDIT.md`](docs/AUDIT.md) — what was inspected, every defect found, what was fixed, what remains.
 * [`docs/DESIGN.md`](docs/DESIGN.md) — design system, mobile-first rules, RTL notes.
 * [`docs/FESTIVAL-INTEGRATION.md`](docs/FESTIVAL-INTEGRATION.md) — the سامانه جشنوارهها section and its data file.

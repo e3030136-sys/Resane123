@@ -26,12 +26,30 @@ export function formatMoney(amount) {
   return `${toPersianDigits(rounded.toLocaleString("en-US"))} تومان`;
 }
 
+/**
+ * The site speaks in Iranian time: dates are always rendered in the Tehran
+ * timezone so two managers on different devices see the same wall clock.
+ */
+export const SITE_TIME_ZONE = "Asia/Tehran";
+
+const jalali = (options) => new Intl.DateTimeFormat("fa-IR-u-ca-persian", { timeZone: SITE_TIME_ZONE, ...options });
+
 /** Jalali (Persian calendar) date from an ISO string, e.g. «۱۲ مهر ۱۴۰۴». */
 export function formatJalaliDate(iso) {
   if (!iso) return "";
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return "";
-  return new Intl.DateTimeFormat("fa-IR-u-ca-persian", { day: "numeric", month: "long", year: "numeric" }).format(date);
+  return jalali({ day: "numeric", month: "long", year: "numeric" }).format(date);
+}
+
+/** Jalali date plus the clock time, e.g. «۱۲ مهر ۱۴۰۴، ساعت ۱۴:۰۵». */
+export function formatJalaliDateTime(iso) {
+  if (!iso) return "";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "";
+  const day = jalali({ day: "numeric", month: "long", year: "numeric" }).format(date);
+  const clock = jalali({ hour: "2-digit", minute: "2-digit", hour12: false }).format(date);
+  return `${day}، ساعت ${clock}`;
 }
 
 /**

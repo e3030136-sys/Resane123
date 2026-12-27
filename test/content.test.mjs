@@ -23,6 +23,15 @@ const hrefsOf = (document) =>
     .filter(Boolean);
 
 describe("document shell", () => {
+  test("every page declares a canonical URL and og:url", () => {
+    for (const page of pages) {
+      const doc = documents.get(page);
+      const canonical = doc.querySelector('link[rel="canonical"]')?.getAttribute("href") ?? "";
+      assert.match(canonical, /^https?:\/\//, `${page}: canonical must be absolute`);
+      assert.equal(doc.querySelector('meta[property="og:url"]')?.getAttribute("content"), canonical, `${page}: og:url must match canonical`);
+    }
+  });
+
   test("every page declares an Open Graph image that exists locally", async () => {
     for (const page of pages) {
       const doc = documents.get(page);
@@ -120,11 +129,33 @@ describe("no fake behaviour in production paths", () => {
     { pattern: /javascript:void/, label: "javascript:void(0)" },
   ];
   test("removed: cart, mock gateway, localStorage auth, alert() mockups", async () => {
-    const files = [...pages, "assets/js/app.js", "assets/js/forms.js", "assets/js/request.js", "assets/js/festivals.js", "assets/js/gallery.js", "assets/js/workshops.js"];
+    const files = [...pages, "assets/js/app.js", "assets/js/forms.js", "assets/js/request.js", "assets/js/festivals.js", "assets/js/gallery.js", "assets/js/workshops.js", "assets/js/admin.js"];
     for (const file of files) {
       const content = await readFile(path.join(ROOT, file), "utf8");
       for (const rule of banned) assert.ok(!rule.pattern.test(content), `${file} still contains ${rule.label}`);
     }
+  });
+
+  test("the console script only references elements that exist in admin.html", async () => {
+    const script = await readFile(path.join(ROOT, "assets/js/admin.js"), "utf8");
+    const document = documents.get("admin.html");
+    const selectors = new Set(
+      [...script.matchAll(/(?:el|querySelector|closest)\(\s*"([^"]+)"/g)]
+        .map((match) => match[1])
+        .filter((selector) => !selector.includes("${") && !selector.includes("=") || /=\"[^"]+\"\]$/.test(selector)),
+    );
+    assert.ok(selectors.size > 10, "expected the console to query a meaningful number of elements");
+    // These are created at runtime by the console itself, not present in the template.
+    const dynamic = new Set(["[data-open-request]", "[data-page]"]);
+    for (const selector of selectors) {
+      if (dynamic.has(selector)) continue;
+      assert.ok(document.querySelector(selector), `admin.js queries ${selector}, which admin.html does not contain`);
+    }
+    for (const hook of ["[data-admin-login]", "[data-admin-logout]", "[data-admin-filters]", "[data-requests-body]", "[data-pager]", "[data-detail]", "[data-status-form]", "[data-audit-list]"]) {
+      assert.ok(document.querySelector(hook), `admin.html is missing ${hook}`);
+    }
+    assert.ok(!/localStorage|sessionStorage|alert\(/.test(script), "the console must not keep state in the browser or use alert()");
+    assert.ok(!/innerHTML/.test(script), "the console must render untrusted request data with textContent");
   });
 
   test("the old fake admin panel is gone and replaced by an honest notice", () => {
