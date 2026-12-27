@@ -74,7 +74,8 @@ test("status changes are append-only events with an audit trail", async () => {
 
   await store.changeStatus({ reference, status: "reviewing", actor: "دبیرخانه", ip: "127.0.0.1" });
   const second = await store.changeStatus({ reference, status: "approved", actor: "دبیرخانه", ip: "127.0.0.1", note: "تأیید تلفنی" });
-  assert.equal(second.from, "reviewing");
+  assert.equal(second.event.from, "reviewing");
+  assert.equal(second.record.status, "approved");
 
   const detail = await store.getRequest(reference);
   assert.equal(detail.record.status, "approved");
@@ -96,10 +97,12 @@ test("invalid transitions are rejected with typed errors", async () => {
   const reference = "RS-AUDIT-0002";
   await store.saveRequest(sample({ reference }));
 
-  await assert.rejects(() => store.changeStatus({ reference, status: "nonsense", actor: "x" }), (error) => error.status === 422);
-  await assert.rejects(() => store.changeStatus({ reference, status: "rejected", actor: "x" }), (error) => error.status === 422);
-  await assert.rejects(() => store.changeStatus({ reference, status: "new", actor: "x" }), (error) => error.status === 409);
-  await assert.rejects(() => store.changeStatus({ reference: "RS-NOPE-9999", status: "reviewing", actor: "x" }), (error) => error.status === 404);
+  await assert.rejects(() => store.changeStatus({ reference, status: "nonsense", actor: "x" }), (error) => error.status === 422 && error.code === "INVALID_STATUS");
+  await assert.rejects(() => store.changeStatus({ reference, status: "rejected", actor: "x" }), (error) => error.status === 422 && error.code === "NOTE_REQUIRED");
+  await assert.rejects(() => store.changeStatus({ reference, status: "new", actor: "x" }), (error) => error.status === 409 && error.code === "UNCHANGED");
+  await assert.rejects(() => store.changeStatus({ reference: "RS-NOPE-9999", status: "reviewing", actor: "x" }), (error) => error.status === 404 && error.code === "NOT_FOUND");
+  // new → completed is not a legal jump (a decision has to be recorded first)
+  await assert.rejects(() => store.changeStatus({ reference, status: "completed", actor: "x" }), (error) => error.status === 422 && error.code === "INVALID_TRANSITION");
 });
 
 test("listing supports search, filters, status counts and pagination", async () => {

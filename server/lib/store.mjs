@@ -29,8 +29,65 @@ export const STATUSES = {
 };
 
 export const STATUS_KEYS = Object.keys(STATUSES);
+
+/**
+ * Transition policy (server-side authority; the console only renders it).
+ *
+ *   new        → reviewing | follow_up | approved | rejected
+ *   reviewing  → follow_up | approved | rejected
+ *   follow_up  → reviewing | approved | rejected
+ *   approved   → completed | rejected
+ *   rejected   → (terminal)
+ *   completed  → (terminal)
+ *
+ * Backward moves (e.g. approved → reviewing) are deliberately not allowed: once a
+ * decision is recorded it stays in the history. A terminal request can only be
+ * reopened through the explicit, audited `reopen` action (see REOPEN_TARGET).
+ */
+export const TRANSITIONS = {
+  new: ["reviewing", "follow_up", "approved", "rejected"],
+  reviewing: ["follow_up", "approved", "rejected"],
+  follow_up: ["reviewing", "approved", "rejected"],
+  approved: ["completed", "rejected"],
+  rejected: [],
+  completed: [],
+};
+
+export const TERMINAL_STATUSES = new Set(["rejected", "completed"]);
+/** Reopening is only allowed back into «در حال بررسی» and always needs a note. */
+export const REOPEN_TARGET = "reviewing";
+
 /** A note is mandatory for these transitions so the trail explains itself. */
 export const NOTE_REQUIRED = new Set(["rejected", "follow_up"]);
+
+export const allowedTransitions = (from) => TRANSITIONS[from] ?? [];
+export const isTerminal = (status) => TERMINAL_STATUSES.has(status);
+
+/** Error with an HTTP status and a stable code the API layer translates. */
+const storeError = (status, code) => Object.assign(new Error(code), { status, code });
+
+/* ------------------------------------------------- per-request serialisation */
+
+const locks = new Map();
+
+/**
+ * Serialises work per key inside this process. Status validation and the event
+ * append both run inside the same critical section, so two concurrent changes to
+ * one request cannot both read the same "previous" status.
+ */
+export function withLock(key, task) {
+  const previous = locks.get(key) ?? Promise.resolve();
+  const result = previous.then(task, task);
+  const tail = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  locks.set(key, tail);
+  tail.finally(() => {
+    if (locks.get(key) === tail) locks.delete(key);
+  });
+  return result;
+}
 
 export const FILES = {
   requests: path.join(DATA_DIR, "requests.ndjson"),
@@ -228,46 +285,64 @@ export async function listAudit({ page = 1, pageSize = 50 } = {}) {
   return { items: sorted.slice(start, start + size), total: sorted.length, page: current, pageSize: size, corrupt };
 }
 
-export async function changeStatus({ reference, status, note = "", actor, ip }) {
-  if (!STATUS_KEYS.includes(status)) {
-    const error = new Error("invalid status");
-    error.status = 422;
-    throw error;
-  }
-  if (NOTE_REQUIRED.has(status) && !String(note).trim()) {
-    const error = new Error("note required");
-    error.status = 422;
-    throw error;
-  }
-  const current = await getRequest(reference);
-  if (!current) {
-    const error = new Error("not found");
-    error.status = 404;
-    throw error;
-  }
-  if (current.record.status === status) {
-    const error = new Error("unchanged");
-    error.status = 409;
-    throw error;
-  }
-  const event = {
-    reference,
-    status,
-    from: current.record.status,
-    note: String(note).trim().slice(0, 500),
-    actor,
-    ip,
-    at: new Date().toISOString(),
-  };
-  await appendRecord(FILES.events, event);
-  await recordAudit({
-    action: "status_changed",
-    actor,
-    reference,
-    ip,
-    detail: { from: event.from, to: status, note: event.note || null },
+/**
+ * Applies a status change.
+ *
+ * @param {{reference: string, status: string, note?: string, actor: string,
+ *          ip?: string|null, reopen?: boolean, expectedStatus?: string|null}} input
+ *
+ * `expectedStatus` is optimistic concurrency control: when the caller states the
+ * status it based its decision on and the request has moved on since, the change
+ * is refused (409 STALE) instead of overwriting someone else's decision.
+ * @returns {Promise<{event: object, record: object, history: object[]}>}
+ */
+export async function changeStatus({ reference, status, note = "", actor, ip = null, reopen = false, expectedStatus = null }) {
+  if (!STATUS_KEYS.includes(status)) throw storeError(422, "INVALID_STATUS");
+  if (!String(actor ?? "").trim()) throw storeError(500, "MISSING_ACTOR");
+
+  const cleanNote = String(note ?? "").trim().slice(0, 500);
+  if ((NOTE_REQUIRED.has(status) || reopen) && !cleanNote) throw storeError(422, "NOTE_REQUIRED");
+
+  return withLock(`request:${reference}`, async () => {
+    const current = await getRequest(reference); // read inside the lock
+    if (!current) throw storeError(404, "NOT_FOUND");
+
+    const from = current.record.status;
+    if (expectedStatus && expectedStatus !== from) throw storeError(409, "STALE");
+    if (from === status) throw storeError(409, "UNCHANGED");
+
+    let action = "transition";
+    if (isTerminal(from)) {
+      if (!reopen) throw storeError(409, "TERMINAL");
+      if (status !== REOPEN_TARGET) throw storeError(422, "INVALID_REOPEN_TARGET");
+      action = "reopened";
+    } else if (!allowedTransitions(from).includes(status)) {
+      throw storeError(422, "INVALID_TRANSITION");
+    }
+
+    const event = {
+      reference,
+      action,
+      status,
+      from,
+      note: cleanNote,
+      actor,
+      ip,
+      at: new Date().toISOString(),
+    };
+    // Durable append; a write failure rejects here and no success is reported.
+    await appendRecord(FILES.events, event);
+    await recordAudit({
+      action: action === "reopened" ? "status_reopened" : "status_changed",
+      actor,
+      reference,
+      ip,
+      detail: { from, to: status, note: cleanNote || null },
+    });
+
+    const detail = await getRequest(reference);
+    return { event, record: detail.record, history: detail.history };
   });
-  return event;
 }
 
 export async function stats() {

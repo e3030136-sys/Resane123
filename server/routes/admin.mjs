@@ -37,13 +37,22 @@ import {
 import {
   STATUSES,
   STATUS_KEYS,
+  allowedTransitions,
   changeStatus,
   getRequest,
+  isTerminal,
   listAudit,
   listRequests,
   recordAudit,
   stats,
 } from "../lib/store.mjs";
+
+/** Adds the transition policy to a request record so the console can render it. */
+const withPolicy = (record) => ({
+  ...record,
+  allowedTransitions: allowedTransitions(record.status),
+  terminal: isTerminal(record.status),
+});
 
 const loginLimiter = createLimiter({ windowMs: 15 * 60_000, max: 5, name: "admin-login" });
 const readLimiter = createLimiter({ windowMs: 60_000, max: 120, name: "admin-read" });
@@ -66,6 +75,28 @@ function authenticate(request) {
 
 const sessionCookie = (value, maxAgeSeconds) =>
   serializeCookie(COOKIE_NAME, value, { maxAgeSeconds, secure: COOKIE_SECURE, httpOnly: true, sameSite: "Strict" });
+
+/** Transition policy exposed to the console (single source of truth stays in the store). */
+const TRANSITIONS_FOR_UI = Object.fromEntries(STATUS_KEYS.map((key) => [key, allowedTransitions(key)]));
+
+const TRANSITION_MESSAGES = {
+  INVALID_STATUS: ["وضعیت ارسالی شناخته نشد.", 422],
+  NOTE_REQUIRED: ["برای این وضعیت، ثبت توضیح الزامی است (رد شده، نیازمند پیگیری و بازگشایی).", 422],
+  INVALID_TRANSITION: ["این تغییر وضعیت مجاز نیست. گزینه‌های مجاز از وضعیت فعلی در فهرست مشخص شده‌اند.", 422],
+  INVALID_REOPEN_TARGET: ["بازگشایی فقط به وضعیت «در حال بررسی» ممکن است.", 422],
+  TERMINAL: ["این درخواست بسته شده است؛ برای تغییر، ابتدا آن را به‌صورت رسمی بازگشایی کنید.", 409],
+  UNCHANGED: ["این درخواست همین وضعیت را دارد.", 409],
+  STALE: ["وضعیت این درخواست توسط کاربر دیگری تغییر کرده است. اطلاعات تازه بارگذاری شد؛ تصمیم خود را دوباره بررسی کنید.", 409],
+  MISSING_ACTOR: ["نشست معتبر نیست.", 401],
+  NOT_FOUND: ["درخواستی با این کد یافت نشد.", 404],
+};
+
+function transitionError(response, error) {
+  const [message, status] = TRANSITION_MESSAGES[error.code] ?? ["تغییر وضعیت انجام نشد.", error.status || 500];
+  return sendError(response, status, message, {
+    "X-Transition-Error": error.code ?? "UNKNOWN",
+  });
+}
 
 /** Nothing is revealed when the console is not configured. */
 const featureDisabled = (response) => sendError(response, 404, "مسیر یافت نشد.");
@@ -111,6 +142,7 @@ export async function handleAdmin(request, response, url) {
         actor: session.actor,
         expiresAt: session.expiresAt,
         statuses: STATUSES,
+        policy: TRANSITIONS_FOR_UI,
       });
     }
 
@@ -123,6 +155,7 @@ export async function handleAdmin(request, response, url) {
         actor: auth.actor,
         readOnly: auth.kind === "token",
         statuses: STATUSES,
+        policy: TRANSITIONS_FOR_UI,
         stats: await stats(),
       });
     }
@@ -178,7 +211,7 @@ export async function handleAdmin(request, response, url) {
     if (request.method === "GET") {
       const detail = await getRequest(reference);
       if (!detail) return sendError(response, 404, "درخواستی با این کد یافت نشد.");
-      return sendJson(response, 200, { ok: true, statuses: STATUSES, ...detail });
+      return sendJson(response, 200, { ok: true, statuses: STATUSES, policy: TRANSITIONS_FOR_UI, ...detail, record: withPolicy(detail.record) });
     }
 
     if (request.method === "PATCH") {
@@ -196,21 +229,29 @@ export async function handleAdmin(request, response, url) {
       }
 
       try {
-        const event = await changeStatus({
+        const result = await changeStatus({
           reference,
           status: text(payload?.status, 40),
           note: text(payload?.note, 500),
           actor: auth.actor,
           ip: clientIp(request),
+          reopen: payload?.reopen === true,
+          expectedStatus: text(payload?.expectedStatus, 40) || null,
         });
-        log("info", "admin_status_changed", { reference, status: event.status, actor: auth.actor });
-        const detail = await getRequest(reference);
-        return sendJson(response, 200, { ok: true, statuses: STATUSES, ...detail });
+        log("info", result.event.action === "reopened" ? "admin_status_reopened" : "admin_status_changed", {
+          reference,
+          status: result.event.status,
+          actor: auth.actor,
+        });
+        return sendJson(response, 200, {
+          ok: true,
+          statuses: STATUSES,
+          policy: TRANSITIONS_FOR_UI,
+          record: withPolicy(result.record),
+          history: result.history,
+        });
       } catch (error) {
-        if (error.status === 422) return sendError(response, 422, "وضعیت یا توضیح ارسالی معتبر نیست (برای «رد شده» و «نیازمند پیگیری» توضیح الزامی است).");
-        if (error.status === 404) return sendError(response, 404, "درخواستی با این کد یافت نشد.");
-        if (error.status === 409) return sendError(response, 409, "این درخواست همین وضعیت را دارد.");
-        throw error;
+        return transitionError(response, error);
       }
     }
 

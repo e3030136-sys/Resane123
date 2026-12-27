@@ -1971,6 +1971,23 @@ margin-block-end: var(--space-sm);
 grid-template-columns: 1fr;
 }
 }
+.field-hint {
+margin: 0.3rem 0 0;
+font-size: var(--fs-2xs);
+color: var(--ink-500);
+}
+.confirm {
+padding: var(--space-sm);
+margin-block: var(--space-sm);
+border: 1px solid var(--gold-200);
+border-radius: var(--radius-sm);
+background: var(--gold-100);
+}
+.confirm__text {
+margin: 0 0 var(--space-2xs);
+font-weight: 600;
+color: var(--gold-700);
+}
 .hero {
 position: relative;
 padding-block: clamp(1.75rem, 4vw, 3rem) clamp(2.25rem, 5vw, 3.75rem);

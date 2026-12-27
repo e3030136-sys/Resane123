@@ -18,7 +18,7 @@ Persian, RTL, mobile-first, dependency-free front end, with a small server for t
 ```bash
 npm run build                    # renders src/ → repository root (index.html, assets/…)
 npm start                        # http://localhost:8080  (static + request API + console)
-npm test                         # 88 automated checks (unit, build, content/a11y, API, admin, deploy)
+npm test                         # 135 automated checks (unit, build, content/a11y, API, admin, deploy)
 npm run verify                   # build + test
 npm run admin:hash -- "pass"     # scrypt hash for the request-console password
 ```
@@ -74,6 +74,8 @@ All environment-specific values come from variables (see `.env.example`):
 | `ADMIN_NAME` | Name shown in the audit trail | default `دبیرخانه` |
 | `SESSION_SECRET` | Optional HMAC key for session cookies (32+ bytes) | optional (derived otherwise) |
 | `SESSION_TTL_MINUTES` | Absolute session lifetime | default `480` |
+| `SESSION_IDLE_MINUTES` | Idle timeout | default `60` |
+| `APP_ENV` | `production` / `staging` / `development` / `test`; staging+production refuse to start without https + Secure cookies + a 32-char `SESSION_SECRET` | recommended |
 | `COOKIE_SECURE` | Force the Secure cookie flag | auto from `SITE_URL` |
 | `ADMIN_TOKEN` | Read-only bearer token for `GET /api/requests` (automation) | optional |
 | `DATA_DIR` | Where submissions, status events and the audit trail are stored | default `./data` |
@@ -118,6 +120,12 @@ offers a prefilled WhatsApp/telephone fallback — it never fakes a success mess
 search, filter (status, type, date), page through submissions, open one, and move it through
 «جدید → در حال بررسی → نیازمند پیگیری / تأیید شده / رد شده / تکمیل شده».
 
+* Status changes follow an explicit server-side policy (`new → reviewing → follow_up/approved/rejected`,
+  `approved → completed`); terminal requests (`rejected`, `completed`) can only be reopened explicitly
+  with a written reason, and every decision is append-only history — see
+  [`docs/STATUS-WORKFLOW.md`](docs/STATUS-WORKFLOW.md).
+* Concurrent decisions are safe: validation and append run inside a per-request critical section and
+  the console sends `expectedStatus`, so a stale tab cannot overwrite a newer decision.
 * Password is verified **server-side** (scrypt, 16k iterations); only a hash is stored in the env.
 * The browser gets an opaque `HttpOnly`, `SameSite=Strict`, HMAC-signed session cookie — never a
   token, never the password. Every `PATCH` needs the per-session CSRF token (`x-csrf-token`)
@@ -145,6 +153,7 @@ search, filter (status, type, date), page through submissions, open one, and mov
 ## Documentation
 
 * [`docs/API.md`](docs/API.md) — every endpoint, payload, status code and storage decision.
+* [`docs/STATUS-WORKFLOW.md`](docs/STATUS-WORKFLOW.md) — allowed status transitions, reopening and concurrency rules.
 * [`docs/AUDIT.md`](docs/AUDIT.md) — what was inspected, every defect found, what was fixed, what remains.
 * [`docs/DESIGN.md`](docs/DESIGN.md) — design system, mobile-first rules, RTL notes.
 * [`docs/FESTIVAL-INTEGRATION.md`](docs/FESTIVAL-INTEGRATION.md) — the سامانه جشنوارهها section and its data file.

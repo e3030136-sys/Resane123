@@ -50,8 +50,10 @@ before(async () => {
       ADMIN_NAME: "دبیرخانه آزمایشی",
       ADMIN_TOKEN: TOKEN,
       TRUST_PROXY_HOPS: "0",
+      APP_ENV: "test",
       SITE_URL: "",
       COOKIE_SECURE: "false",
+      SESSION_SECRET: "test-session-secret-0123456789abcdef",
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -178,8 +180,9 @@ describe("authorisation boundaries", () => {
   });
 });
 
+const references = [];
+
 describe("request management", () => {
-  const references = [];
 
   test("seeded public submissions appear in the inbox", async () => {
     const seeds = [
@@ -301,13 +304,275 @@ describe("request management", () => {
     assert.equal(change.actor, "دبیرخانه آزمایشی");
     assert.ok(!JSON.stringify(payload).includes("09120000001"), "the audit trail must not store phone numbers");
   });
+});
 
-  test("logout invalidates the session server-side", async () => {
+/* ------------------------------------------- transition policy over HTTP */
+
+describe("status workflow over the API", () => {
+  test("an illegal jump is refused with a machine-readable code", async () => {
+    const reference = references[1];
+    const response = await fetch(`${base}/api/admin/requests/${reference}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Cookie: cookie, "x-csrf-token": csrf },
+      body: JSON.stringify({ status: "completed" }),
+    });
+    assert.equal(response.status, 422);
+    assert.equal(response.headers.get("x-transition-error"), "INVALID_TRANSITION");
+    const payload = await response.json();
+    assert.match(payload.error, /مجاز نیست/);
+
+    const detail = await (await adminFetch(`/api/admin/requests/${reference}`)).json();
+    assert.deepEqual(detail.record.allowedTransitions, ["reviewing", "follow_up", "approved", "rejected"]);
+    assert.equal(detail.record.terminal, false);
+  });
+
+  test("a stale decision is rejected and the newer status survives", async () => {
+    const reference = references[1];
+    const fresh = await (await adminFetch(`/api/admin/requests/${reference}`)).json();
+    const current = fresh.record.status;
+
+    const moved = await fetch(`${base}/api/admin/requests/${reference}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Cookie: cookie, "x-csrf-token": csrf },
+      body: JSON.stringify({ status: "reviewing", expectedStatus: current }),
+    });
+    assert.equal(moved.status, 200);
+    assert.equal((await moved.json()).record.status, "reviewing");
+
+    const stale = await fetch(`${base}/api/admin/requests/${reference}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Cookie: cookie, "x-csrf-token": csrf },
+      body: JSON.stringify({ status: "approved", expectedStatus: current }),
+    });
+    assert.equal(stale.status, 409);
+    assert.equal(stale.headers.get("x-transition-error"), "STALE");
+
+    const detail = await (await adminFetch(`/api/admin/requests/${reference}`)).json();
+    assert.equal(detail.record.status, "reviewing", "the stale decision must not be applied");
+  });
+
+  test("a terminal request needs an explicit, noted reopen", async () => {
+    const reference = references[1];
+    // reviewing → rejected (terminal)
+    const rejected = await fetch(`${base}/api/admin/requests/${reference}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Cookie: cookie, "x-csrf-token": csrf },
+      body: JSON.stringify({ status: "rejected", note: "شرایط برگزاری فراهم نشد", expectedStatus: "reviewing" }),
+    });
+    assert.equal(rejected.status, 200);
+    const afterReject = await rejected.json();
+    assert.equal(afterReject.record.status, "rejected");
+    assert.equal(afterReject.record.terminal, true);
+    assert.deepEqual(afterReject.record.allowedTransitions, []);
+
+    const plainChange = await fetch(`${base}/api/admin/requests/${reference}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Cookie: cookie, "x-csrf-token": csrf },
+      body: JSON.stringify({ status: "reviewing", note: "بدون بازگشایی", expectedStatus: "rejected" }),
+    });
+    assert.equal(plainChange.status, 409);
+    assert.equal(plainChange.headers.get("x-transition-error"), "TERMINAL");
+
+    const reopenWithoutNote = await fetch(`${base}/api/admin/requests/${reference}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Cookie: cookie, "x-csrf-token": csrf },
+      body: JSON.stringify({ status: "reviewing", reopen: true, expectedStatus: "rejected" }),
+    });
+    assert.equal(reopenWithoutNote.status, 422);
+    assert.equal(reopenWithoutNote.headers.get("x-transition-error"), "NOTE_REQUIRED");
+
+    const reopened = await fetch(`${base}/api/admin/requests/${reference}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Cookie: cookie, "x-csrf-token": csrf },
+      body: JSON.stringify({ status: "reviewing", reopen: true, note: "درخواست تجدیدنظر دبیرخانه", expectedStatus: "rejected" }),
+    });
+    assert.equal(reopened.status, 200);
+    const payload = await reopened.json();
+    assert.equal(payload.record.status, "reviewing");
+    assert.equal(payload.history.at(-1).action, "reopened");
+    assert.equal(payload.history.at(-1).from, "rejected");
+
+    const audit = await (await adminFetch("/api/admin/audit?pageSize=50")).json();
+    assert.ok(audit.items.some((item) => item.action === "status_reopened" && item.reference === reference));
+  });
+
+  test("the automation token still cannot change a status", async () => {
+    const response = await adminFetch(`/api/admin/requests/${references[1]}`, {
+      method: "PATCH",
+      token: TOKEN,
+      withCookie: false,
+      body: { status: "approved" },
+    });
+    assert.equal(response.status, 403);
+  });
+});
+
+/* ---------------------------------------------------- hardened environments */
+
+async function startServer(extraEnv) {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "resane-env-"));
+  const port = 25000 + Math.floor(Math.random() * 12000);
+  const child = spawn(process.execPath, ["server/index.mjs"], {
+    cwd: ROOT,
+    env: {
+      ...process.env,
+      PORT: String(port),
+      HOST: "127.0.0.1",
+      DATA_DIR: directory,
+      ADMIN_PASSWORD_HASH: await hashPassword(PASSWORD),
+      ADMIN_NAME: "دبیرخانه",
+      SESSION_SECRET: "a".repeat(48),
+      TRUST_PROXY_HOPS: "0",
+      ...extraEnv,
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let stderr = "";
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", (chunk) => {
+    stderr += chunk;
+  });
+  // Registered immediately so an early exit (fail-fast configuration) is never missed.
+  const exited = new Promise((resolve) => child.once("exit", (code) => resolve(code ?? 1)));
+  const url = `http://127.0.0.1:${port}`;
+  if (!extraEnv.EXPECT_FAILURE) await waitForHealth(url).catch(() => {});
+  return {
+    base: url,
+    child,
+    stderr: () => stderr,
+    async waitForExit() {
+      return child.exitCode !== null ? child.exitCode : exited;
+    },
+    async stop() {
+      if (child.exitCode === null && !child.killed) child.kill("SIGTERM");
+      await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 2000))]);
+      await rm(directory, { recursive: true, force: true });
+    },
+  };
+}
+
+describe("cookie hardening", () => {
+  test("staging over https issues a Secure, HttpOnly, SameSite=Strict cookie", async () => {
+    const server = await startServer({
+      APP_ENV: "staging",
+      SITE_URL: "https://stage.example.test",
+      FESTIVAL_BASE_URL: "https://festival.stage.example.test",
+    });
+    try {
+      const response = await fetch(`${server.base}/api/admin/session`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ password: PASSWORD }),
+      });
+      assert.equal(response.status, 200);
+      const setCookie = response.headers.get("set-cookie");
+      assert.match(setCookie, /HttpOnly/);
+      assert.match(setCookie, /SameSite=Strict/);
+      assert.match(setCookie, /Secure/);
+      assert.match(setCookie, /Path=\//);
+      assert.ok(!/Domain=/i.test(setCookie), "the session cookie must stay host-only");
+      const body = await response.json();
+      assert.ok(!JSON.stringify(body).includes("scrypt$"), "the password hash must never leave the server");
+      assert.ok(!JSON.stringify(body).includes("a".repeat(48)), "the signing secret must never leave the server");
+    } finally {
+      await server.stop();
+    }
+  });
+
+  test("staging without https refuses to start", async () => {
+    const server = await startServer({ APP_ENV: "staging", SITE_URL: "http://stage.example.test", EXPECT_FAILURE: "1" });
+    const code = await server.waitForExit();
+    assert.equal(code, 1, "the process must fail fast");
+    assert.match(server.stderr(), /SITE_URL|COOKIE_SECURE/i);
+    await server.stop();
+  });
+
+  test("staging without a strong SESSION_SECRET refuses to start", async () => {
+    const server = await startServer({ APP_ENV: "production", SITE_URL: "https://example.test", SESSION_SECRET: "short", EXPECT_FAILURE: "1" });
+    const code = await server.waitForExit();
+    assert.equal(code, 1);
+    assert.match(server.stderr(), /SESSION_SECRET/);
+    await server.stop();
+  });
+
+  test("development over http still works and warns instead of failing", async () => {
+    const server = await startServer({ APP_ENV: "development", SITE_URL: "", SESSION_SECRET: "" });
+    const health = await fetch(`${server.base}/api/health`);
+    assert.equal(health.status, 200);
+    const login = await fetch(`${server.base}/api/admin/session`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ password: PASSWORD }),
+    });
+    assert.equal(login.status, 200);
+    assert.ok(!/Secure/.test(login.headers.get("set-cookie")), "development may run without Secure over http");
+    await server.stop();
+  });
+});
+
+describe("session lifetime and proxy trust", () => {
+  test("an expired session is rejected", async () => {
+    const server = await startServer({
+      APP_ENV: "development",
+      SITE_URL: "",
+      SESSION_SECRET: "",
+      SESSION_TTL_MINUTES: "0.02",
+      SESSION_IDLE_MINUTES: "60",
+      TRUST_PROXY_HOPS: "1",
+    });
+    try {
+      const login = await fetch(`${server.base}/api/admin/session`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ password: PASSWORD }),
+      });
+      const cookieValue = login.headers.get("set-cookie").split(";")[0];
+      const alive = await fetch(`${server.base}/api/admin/session`, { headers: { Cookie: cookieValue } });
+      assert.equal(alive.status, 200);
+
+      await new Promise((resolve) => setTimeout(resolve, 1600));
+      const expired = await fetch(`${server.base}/api/admin/session`, { headers: { Cookie: cookieValue } });
+      assert.equal(expired.status, 401, "sessions must expire on the server");
+
+      // With TRUST_PROXY_HOPS=1 the right-most X-Forwarded-For entry is used.
+      await fetch(`${server.base}/api/requests`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Forwarded-For": "203.0.113.9" },
+        body: JSON.stringify({ kind: "newsletter", mobile: "09123334444", consent: true }),
+      });
+      const relogin = await fetch(`${server.base}/api/admin/session`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ password: PASSWORD }),
+      });
+      const fresh = (await relogin.headers.get("set-cookie")).split(";")[0];
+      const list = await fetch(`${server.base}/api/admin/requests?pageSize=5`, { headers: { Cookie: fresh } });
+      const payload = await list.json();
+      assert.equal(payload.items[0].ip, "203.0.113.9");
+    } finally {
+      await server.stop();
+    }
+  });
+
+  test("with TRUST_PROXY_HOPS=0 a forged X-Forwarded-For is ignored", async () => {
+    await fetch(`${base}/api/requests`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Forwarded-For": "198.51.100.7" },
+      body: JSON.stringify({ kind: "newsletter", mobile: "09125556666", consent: true }),
+    });
+    const payload = await (await adminFetch("/api/admin/requests?pageSize=1")).json();
+    assert.equal(payload.items[0].ip, "127.0.0.1");
+  });
+});
+
+/* The shared cookie is destroyed here, so this suite must stay last. */
+describe("logout", () => {
+  test("logout invalidates the session server-side (runs last: it ends the shared session)", async () => {
     const response = await adminFetch("/api/admin/session", { method: "DELETE", csrfToken: csrf });
     assert.equal(response.status, 200);
     assert.match(response.headers.get("set-cookie") ?? "", /resane_admin=;.*Max-Age=0/);
 
     const after = await adminFetch("/api/admin/session");
     assert.equal(after.status, 401, "the cookie must no longer be accepted");
-  });
+});
 });

@@ -126,21 +126,37 @@
           <h2 id="detail-title">جزئیات درخواست</h2>
           <div data-detail-body></div>
           <form data-status-form>
+            <div class="field" data-reopen-field hidden>
+              <label for="status-reopen">
+                <input id="status-reopen" name="reopen" type="checkbox">
+                بازگشایی رسمی این درخواست بسته‌شده
+              </label>
+              <p class="field-hint">درخواست «رد شده» یا «تکمیل شده» قفل است. بازگشایی آن را به «در حال بررسی» برمی‌گرداند، توضیح می‌خواهد و در گزارش رویدادها ثبت می‌شود.</p>
+            </div>
             <div class="field">
               <label for="status-select">وضعیت جدید</label>
-              <select id="status-select" name="status" required data-status-options></select>
+              <select id="status-select" name="status" required></select>
+              <p class="field-hint" data-status-hint>فقط تغییرهای مجاز از وضعیت فعلی در این فهرست آمده است.</p>
               <p class="field__error" data-error-for="status" role="alert"></p>
             </div>
             <div class="field">
               <label for="status-note">توضیح برای تاریخچه</label>
-              <textarea id="status-note" name="note" rows="3" maxlength="500" placeholder="برای «رد شده» و «نیازمند پیگیری» الزامی است."></textarea>
+              <textarea id="status-note" name="note" rows="3" maxlength="500" placeholder="برای «رد شده»، «نیازمند پیگیری» و بازگشایی الزامی است." aria-describedby="status-note-hint"></textarea>
+              <p class="field-hint" id="status-note-hint">این متن همراه نام شما و زمان در تاریخچه درخواست می‌ماند.</p>
               <p class="field__error" data-error-for="note" role="alert"></p>
+            </div>
+            <div class="confirm" data-confirm hidden role="group" aria-labelledby="confirm-title">
+              <p class="confirm__text" id="confirm-title" data-confirm-text></p>
+              <div class="btn-row">
+                <button class="btn btn--primary" type="button" data-confirm-accept>تأیید نهایی</button>
+                <button class="btn btn--ghost" type="button" data-confirm-cancel>لغو</button>
+              </div>
             </div>
             <div class="btn-row">
               <button class="btn btn--primary" type="submit" data-status-submit>ثبت وضعیت</button>
               <button class="btn btn--ghost" type="button" data-detail-close>بستن</button>
             </div>
-            <p class="form-note">هر تغییر وضعیت با نام کاربر، زمان و توضیح در گزارش رویدادها ثبت می‌شود.</p>
+            <p class="form-note">هر تغییر وضعیت با نام کاربر، زمان و توضیح در گزارش رویدادها ثبت می‌شود و قابل حذف نیست.</p>
           </form>
           <h3 class="console-subtitle">تاریخچه وضعیت‌ها</h3>
           <ol class="timeline" data-detail-history></ol>

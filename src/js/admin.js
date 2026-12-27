@@ -1,10 +1,12 @@
 /**
  * Request console for the secretariat.
  *
- * The session cookie is HttpOnly and the CSRF token lives only in this module's
- * memory (never in storage). Every value coming from the API is rendered with
- * textContent — request payloads are user-supplied and must never be injected as
- * HTML.
+ * - The session cookie is HttpOnly and the CSRF token lives only in this module's
+ *   memory (never in storage, never in a URL).
+ * - Every value coming from the API is rendered with textContent: request payloads
+ *   are user-supplied and must never be injected as HTML.
+ * - Only transitions allowed by the server policy are offered, terminal requests
+ *   can only be reopened explicitly, and destructive changes ask for confirmation.
  */
 import { formatJalaliDate, toPersianDigits } from "./lib/dates.js";
 
@@ -45,22 +47,35 @@ const VALUE_LABELS = {
   online: "برخط",
 };
 
+/** Changes that end or reopen a request always ask for explicit confirmation. */
+const NEEDS_CONFIRMATION = new Set(["rejected", "completed"]);
+
 const state = {
   csrf: null,
   actor: "",
   readOnly: false,
   statuses: {},
+  policy: {},
   filters: { q: "", status: "", kind: "", from: "", to: "" },
   page: 1,
   pages: 1,
   selected: null,
+  detail: null,
+  busy: false,
+  pending: null,
 };
 
 const el = (selector) => document.querySelector(selector);
 const notice = () => el("[data-console-notice]");
 const stateLine = () => el("[data-console-state]");
-
 const NOTHING = "—";
+
+/** Phone numbers are only shown in full inside the detail view. */
+function maskMobile(value) {
+  const digits = String(value ?? "").replace(/\D/g, "");
+  if (digits.length < 7) return digits ? "***" : NOTHING;
+  return `${digits.slice(0, 4)}***${digits.slice(-2)}`;
+}
 
 function setState(text, tone = "info") {
   const node = stateLine();
@@ -130,6 +145,8 @@ async function api(pathname, { method = "GET", body } = {}) {
 
 function showLogin(message = "") {
   state.csrf = null;
+  state.detail = null;
+  state.selected = null;
   el("[data-console-login]").hidden = false;
   el("[data-console-app]").hidden = true;
   el("[data-console-fallback]").hidden = true;
@@ -150,22 +167,21 @@ async function showConsole(session) {
   state.actor = session.actor ?? "";
   state.readOnly = session.readOnly === true;
   state.statuses = session.statuses ?? state.statuses;
+  state.policy = session.policy ?? state.policy;
   el("[data-console-login]").hidden = true;
   el("[data-console-fallback]").hidden = true;
   el("[data-console-app]").hidden = false;
-  setState(state.readOnly ? "این نشست فقط خواندنی است." : "", state.readOnly ? "warn" : "info");
-  fillStatusSelects();
+  setState(state.readOnly ? "این نشست فقط خواندنی است؛ امکان تغییر وضعیت وجود ندارد." : "", state.readOnly ? "warn" : "info");
+  fillFilterStatuses();
   await Promise.all([loadRequests(1), loadStats()]);
 }
 
-function fillStatusSelects() {
-  const entries = Object.entries(state.statuses);
+function fillFilterStatuses() {
   for (const select of document.querySelectorAll("[data-status-options]")) {
     const current = select.value;
-    const isFilter = select.name === "status" && select.closest("[data-admin-filters]");
     select.replaceChildren();
-    if (isFilter) select.append(new Option("همه وضعیت‌ها", ""));
-    for (const [value, label] of entries) select.append(new Option(label, value));
+    select.append(new Option("همه وضعیت‌ها", ""));
+    for (const [value, label] of Object.entries(state.statuses)) select.append(new Option(label, value));
     if (current) select.value = current;
   }
 }
@@ -201,7 +217,7 @@ function renderRows(items) {
 
     row.append(cell(KIND_LABELS[item.kind] ?? item.kind));
     row.append(cell(data.orgName || data.fullName || data.item || NOTHING));
-    row.append(ltrCell(data.mobile));
+    row.append(ltrCell(maskMobile(data.mobile)));
     row.append(cell(item.receivedAt ? formatJalaliDate(item.receivedAt) : NOTHING));
     const statusCell = document.createElement("td");
     statusCell.append(statusBadge(item.status, item.statusLabel));
@@ -273,23 +289,65 @@ function detailRow(label, value) {
   return row;
 }
 
+/** Offers only the destinations the server allows for the current status. */
+function renderStatusOptions(record) {
+  const select = el("#status-select");
+  const reopenField = el("[data-reopen-field]");
+  const reopen = el("#status-reopen");
+  const hint = el("[data-status-hint]");
+  if (!select) return;
+
+  select.replaceChildren();
+  select.disabled = state.readOnly;
+  if (reopen) {
+    reopen.checked = false;
+    reopen.disabled = state.readOnly;
+  }
+  el("[data-confirm]").hidden = true;
+  state.pending = null;
+
+  if (record.terminal) {
+    reopenField.hidden = false;
+    select.append(new Option(state.statuses.reviewing ?? "در حال بررسی", "reviewing"));
+    hint.textContent = "این درخواست بسته شده است و قابل ویرایش نیست. تنها راه تغییر، بازگشایی رسمی به «در حال بررسی» است.";
+    return;
+  }
+
+  reopenField.hidden = true;
+  const allowed = record.allowedTransitions ?? state.policy[record.status] ?? [];
+  if (!allowed.length || state.readOnly) {
+    select.append(new Option("تغییری مجاز نیست", ""));
+    select.disabled = true;
+    hint.textContent = state.readOnly
+      ? "این نشست فقط خواندنی است."
+      : "از وضعیت فعلی، مقصد مجازی وجود ندارد.";
+    return;
+  }
+  select.append(new Option("انتخاب کنید…", ""));
+  for (const key of allowed) select.append(new Option(state.statuses[key] ?? key, key));
+  hint.textContent = `از وضعیت «${state.statuses[record.status] ?? record.status}» فقط این مقصدها مجاز است.`;
+}
+
 function renderDetail(detail) {
-  const data = detail.record.data ?? {};
+  const record = detail.record;
+  const data = record.data ?? {};
+  state.detail = detail;
+
   const body = el("[data-detail-body]");
   body.replaceChildren();
 
   const list = document.createElement("dl");
   list.className = "detail-list";
-  list.append(detailRow("کد پیگیری", detail.record.reference));
-  list.append(detailRow("نوع درخواست", KIND_LABELS[detail.record.kind] ?? detail.record.kind));
-  list.append(detailRow("وضعیت کنونی", state.statuses[detail.record.status] ?? detail.record.status));
-  list.append(detailRow("زمان ثبت", formatJalaliDate(detail.record.receivedAt)));
+  list.append(detailRow("کد پیگیری", record.reference));
+  list.append(detailRow("نوع درخواست", KIND_LABELS[record.kind] ?? record.kind));
+  list.append(detailRow("وضعیت کنونی", state.statuses[record.status] ?? record.status));
+  list.append(detailRow("زمان ثبت", formatJalaliDate(record.receivedAt)));
   for (const [key, label] of Object.entries(FIELD_LABELS)) {
     if (data[key] === undefined || data[key] === "" || data[key] === true) continue;
     list.append(detailRow(label, VALUE_LABELS[data[key]] ?? String(data[key])));
   }
-  if (detail.record.estimate?.total) {
-    list.append(detailRow("برآورد هزینه (سرور)", `${toPersianDigits(detail.record.estimate.total.toLocaleString("fa-IR"))} تومان`));
+  if (record.estimate?.total) {
+    list.append(detailRow("برآورد هزینه (سرور)", `${toPersianDigits(record.estimate.total.toLocaleString("fa-IR"))} تومان`));
   }
   body.append(list);
 
@@ -303,7 +361,9 @@ function renderDetail(detail) {
   for (const event of detail.history) {
     const item = document.createElement("li");
     const head = document.createElement("strong");
-    head.textContent = `${state.statuses[event.from] ?? event.from} ← ${state.statuses[event.status] ?? event.status}`;
+    head.textContent = `${state.statuses[event.from] ?? event.from} ← ${state.statuses[event.status] ?? event.status}${
+      event.action === "reopened" ? " (بازگشایی)" : ""
+    }`;
     const meta = document.createElement("span");
     meta.className = "timeline__meta";
     meta.textContent = `${formatJalaliDate(event.at)} — ${event.actor ?? NOTHING}`;
@@ -317,8 +377,7 @@ function renderDetail(detail) {
     history.append(item);
   }
 
-  const select = el("#status-select");
-  if (select) select.value = detail.record.status;
+  renderStatusOptions(record);
   fieldError("status", "");
   fieldError("note", "");
   el("#status-note").value = "";
@@ -360,6 +419,7 @@ async function openDetail(reference) {
   if (status === 404) return setNotice("این درخواست یافت نشد.", "warn");
   if (status !== 200) return setNotice("نمایش جزئیات انجام نشد.");
   state.selected = reference;
+  state.statuses = payload.statuses ?? state.statuses;
   renderDetail(payload);
 }
 
@@ -370,7 +430,7 @@ async function loadAudit() {
   if (status !== 200) {
     list.replaceChildren();
     const item = document.createElement("li");
-    item.textContent = "دسترسی به گزارش رویدادها ممکن نشد.";
+    item.textContent = status === 401 ? "نشست شما بسته شده است." : "دسترسی به گزارش رویدادها ممکن نشد.";
     list.append(item);
     return;
   }
@@ -380,13 +440,15 @@ async function loadAudit() {
     const head = document.createElement("strong");
     head.textContent = entry.action === "status_changed"
       ? `تغییر وضعیت ${entry.reference ?? ""}`
-      : entry.action === "login"
-        ? "ورود به صندوق درخواست‌ها"
-        : entry.action === "logout"
-          ? "خروج از صندوق درخواست‌ها"
-          : entry.action === "login_failed"
-            ? "تلاش ناموفق برای ورود"
-            : entry.action;
+      : entry.action === "status_reopened"
+        ? `بازگشایی درخواست ${entry.reference ?? ""}`
+        : entry.action === "login"
+          ? "ورود به صندوق درخواست‌ها"
+          : entry.action === "logout"
+            ? "خروج از صندوق درخواست‌ها"
+            : entry.action === "login_failed"
+              ? "تلاش ناموفق برای ورود"
+              : entry.action;
     const meta = document.createElement("span");
     meta.className = "timeline__meta";
     meta.textContent = `${formatJalaliDate(entry.at)} — ${entry.actor ?? NOTHING}`;
@@ -394,6 +456,91 @@ async function loadAudit() {
     list.append(item);
   }
   list.dataset.loaded = "true";
+}
+
+/* ------------------------------------------------------------ status change */
+
+function confirmText(status, reopen) {
+  if (reopen) return "این درخواست بسته شده است. با بازگشایی، به «در حال بررسی» برمی‌گردد و در گزارش رویدادها ثبت می‌شود. ادامه می‌دهید؟";
+  return `وضعیت به «${state.statuses[status] ?? status}» تغییر می‌کند و برای همیشه در تاریخچه می‌ماند. ادامه می‌دهید؟`;
+}
+
+function askConfirmation(text) {
+  const box = el("[data-confirm]");
+  el("[data-confirm-text]").textContent = text;
+  box.hidden = false;
+  el("[data-confirm-accept]").focus();
+}
+
+async function submitStatus() {
+  if (state.busy || !state.selected || !state.detail) return;
+  const form = el("[data-status-form]");
+  const status = form.elements.status.value;
+  const note = form.elements.note.value.trim();
+  const reopen = Boolean(form.elements.reopen?.checked);
+
+  fieldError("status", "");
+  fieldError("note", "");
+
+  if (state.readOnly) return setNotice("این نشست فقط خواندنی است.", "warn");
+  if (!status) {
+    fieldError("status", "وضعیت جدید را انتخاب کنید.");
+    form.elements.status.focus();
+    return;
+  }
+  if ((["rejected", "follow_up"].includes(status) || reopen) && note.length < 3) {
+    fieldError("note", "برای این تغییر، توضیح کوتاه (حداقل ۳ نویسه) الزامی است.");
+    form.elements.note.focus();
+    return;
+  }
+
+  const needsConfirm = reopen || NEEDS_CONFIRMATION.has(status);
+  if (needsConfirm && !state.pending) {
+    state.pending = { status, note, reopen };
+    askConfirmation(confirmText(status, reopen));
+    return;
+  }
+  state.pending = null;
+  el("[data-confirm]").hidden = true;
+
+  state.busy = true;
+  const submit = el("[data-status-submit]");
+  const accept = el("[data-confirm-accept]");
+  const original = submit.textContent;
+  submit.disabled = true;
+  accept.disabled = true;
+  submit.textContent = "در حال ثبت…";
+
+  const { status: code, payload } = await api(`/api/admin/requests/${encodeURIComponent(state.selected)}`, {
+    method: "PATCH",
+    // Tells the server which state this decision was based on: a concurrent change
+    // makes the request stale instead of silently overwriting the other decision.
+    body: { status, note, reopen, expectedStatus: state.detail?.record?.status ?? null },
+  });
+
+  state.busy = false;
+  submit.disabled = false;
+  accept.disabled = false;
+  submit.textContent = original;
+
+  if (code === 200 && payload?.ok) {
+    state.statuses = payload.statuses ?? state.statuses;
+    state.policy = payload.policy ?? state.policy;
+    renderDetail(payload);
+    await Promise.all([loadRequests(state.page), loadStats()]);
+    setNotice(reopen ? "درخواست بازگشایی و در تاریخچه ثبت شد." : "وضعیت ثبت شد و در تاریخچه ماند.", "info");
+    return;
+  }
+  if (code === 401) return showLogin("نشست شما بسته شده است. دوباره وارد شوید.");
+  if (code === 403) return setNotice("توکن امنیتی نشست معتبر نیست. صفحه را دوباره بارگذاری کنید.", "warn");
+  if (code === 409 || code === 422) {
+    const message = payload?.error ?? "این تغییر وضعیت مجاز نیست.";
+    setNotice(message, "warn");
+    fieldError("status", message);
+    await openDetail(state.selected); // refresh the allowed options from the server
+    return;
+  }
+  setNotice("ثبت وضعیت انجام نشد. دوباره تلاش کنید.");
 }
 
 /* ------------------------------------------------------------------ events */
@@ -409,9 +556,12 @@ el("[data-admin-login]")?.addEventListener("submit", async (event) => {
     return;
   }
   const submit = el("[data-login-submit]");
+  if (state.busy) return;
+  state.busy = true;
   submit.disabled = true;
   submit.textContent = "در حال بررسی…";
   const { status, payload } = await api("/api/admin/session", { method: "POST", body: { password } });
+  state.busy = false;
   submit.disabled = false;
   submit.textContent = "ورود";
 
@@ -436,6 +586,7 @@ el("[data-admin-login]")?.addEventListener("submit", async (event) => {
 el("[data-admin-logout]")?.addEventListener("click", async () => {
   await api("/api/admin/session", { method: "DELETE" });
   state.selected = null;
+  state.detail = null;
   el("[data-detail]").hidden = true;
   showLogin("از حساب خارج شدید.");
 });
@@ -477,46 +628,32 @@ el("[data-pager]")?.addEventListener("click", (event) => {
 
 el("[data-detail-close]")?.addEventListener("click", () => {
   el("[data-detail]").hidden = true;
+  el("[data-confirm]").hidden = true;
+  state.pending = null;
   state.selected = null;
+  state.detail = null;
 });
 
-el("[data-status-form]")?.addEventListener("submit", async (event) => {
+el("[data-status-form]")?.addEventListener("submit", (event) => {
   event.preventDefault();
-  if (!state.selected) return;
-  const form = event.currentTarget;
-  const status = form.elements.status.value;
-  const note = form.elements.note.value.trim();
-  fieldError("status", "");
-  fieldError("note", "");
-  if (!status) return fieldError("status", "وضعیت جدید را انتخاب کنید.");
-  if (["rejected", "follow_up"].includes(status) && note.length < 3) {
-    fieldError("note", "برای این وضعیت، توضیح کوتاه الزامی است.");
-    form.elements.note.focus();
-    return;
-  }
-  if (state.readOnly) return setNotice("این نشست فقط خواندنی است.", "warn");
+  submitStatus();
+});
 
-  const submit = el("[data-status-submit]");
-  submit.disabled = true;
-  submit.textContent = "در حال ثبت…";
-  const { status: code, payload } = await api(`/api/admin/requests/${encodeURIComponent(state.selected)}`, {
-    method: "PATCH",
-    body: { status, note },
-  });
-  submit.disabled = false;
-  submit.textContent = "ثبت وضعیت";
+el("[data-confirm-accept]")?.addEventListener("click", () => {
+  if (!state.pending) return;
+  submitStatus();
+});
 
-  if (code === 200 && payload?.ok) {
-    renderDetail(payload);
-    await Promise.all([loadRequests(state.page), loadStats()]);
-    setNotice("وضعیت ثبت شد.", "info");
-    return;
-  }
-  if (code === 401) return showLogin("نشست شما بسته شده است. دوباره وارد شوید.");
-  if (code === 403) return setNotice("توکن امنیتی نشست معتبر نیست. صفحه را دوباره بارگذاری کنید.", "warn");
-  if (code === 409) return setNotice("این درخواست همین وضعیت را دارد.", "warn");
-  if (code === 422) return fieldError("note", payload?.error ?? "وضعیت یا توضیح معتبر نیست.");
-  setNotice("ثبت وضعیت انجام نشد. دوباره تلاش کنید.");
+el("[data-confirm-cancel]")?.addEventListener("click", () => {
+  state.pending = null;
+  el("[data-confirm]").hidden = true;
+  setNotice("تغییر وضعیت لغو شد.", "info");
+});
+
+el("#status-reopen")?.addEventListener("change", (event) => {
+  const status = el("#status-select");
+  if (event.currentTarget.checked) status.value = "reviewing";
+  status.disabled = !event.currentTarget.checked && state.detail?.record?.terminal === true;
 });
 
 el(".console-audit")?.addEventListener("toggle", (event) => {

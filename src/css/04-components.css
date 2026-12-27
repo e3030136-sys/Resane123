@@ -1266,3 +1266,25 @@ html.is-locked {
     grid-template-columns: 1fr;
   }
 }
+
+/* --- transition confirmation --------------------------------------------- */
+
+.field-hint {
+  margin: 0.3rem 0 0;
+  font-size: var(--fs-2xs);
+  color: var(--ink-500);
+}
+
+.confirm {
+  padding: var(--space-sm);
+  margin-block: var(--space-sm);
+  border: 1px solid var(--gold-200);
+  border-radius: var(--radius-sm);
+  background: var(--gold-100);
+}
+
+.confirm__text {
+  margin: 0 0 var(--space-2xs);
+  font-weight: 600;
+  color: var(--gold-700);
+}

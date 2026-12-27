@@ -25,6 +25,9 @@ services:
       # Optional signing key; without it the key is derived from the password hash.
       SESSION_SECRET: ${SESSION_SECRET:-}
       SESSION_TTL_MINUTES: ${SESSION_TTL_MINUTES:-480}
+      SESSION_IDLE_MINUTES: ${SESSION_IDLE_MINUTES:-60}
+      # staging/production refuse to start without https SITE_URL + 32-char SESSION_SECRET.
+      COOKIE_SECURE: ${COOKIE_SECURE:-}
       # Read-only automation token; the browser console never uses it.
       ADMIN_TOKEN: ${ADMIN_TOKEN:-}
       TRUST_PROXY_HOPS: ${TRUST_PROXY_HOPS:-1}

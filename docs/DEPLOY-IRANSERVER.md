@@ -74,17 +74,19 @@ npm run admin:hash -- "یک گذرواژهٔ بلند و یکتا"
 `.env` نمونه‌ی استیجینگ:
 
 ```env
+# staging/production در این حالت‌ها سخت‌گیرانه بررسی می‌شود (ادامه را ببینید)
+APP_ENV=staging
 SITE_URL=https://stage.example.ir
 FESTIVAL_BASE_URL=https://stage-festival.example.ir
-APP_ENV=staging
 PORT=8080
 HOST=0.0.0.0
 DATA_DIR=/data
 # کنسول درخواست‌ها (الزامی برای پیگیری فرم‌ها)
 ADMIN_PASSWORD_HASH=<خروجی npm run admin:hash>
 ADMIN_NAME=دبیرخانه
-SESSION_SECRET=<خروجی openssl rand -hex 32>
+SESSION_SECRET=<خروجی openssl rand -hex 32 — حداقل ۳۲ نویسه و اجباری>
 SESSION_TTL_MINUTES=480
+SESSION_IDLE_MINUTES=60
 # توکن اتوماسیون، فقط خواندنی (اختیاری)
 ADMIN_TOKEN=<خروجی openssl rand -hex 32>
 TRUST_PROXY_HOPS=1
@@ -92,6 +94,15 @@ DOMAIN=stage.example.ir
 ACME_EMAIL=admin@example.ir
 ```
 
+> **قواعد سخت‌گیرانه‌ی استیجینگ/عملیاتی (سرور در صورت تخلف بالا نمی‌آید):**
+> ۱) `SITE_URL` باید `https` باشد؛ ۲) کوکی‌ها `Secure` باشند (از `SITE_URL` استنتاج یا با `COOKIE_SECURE=true`)؛
+> ۳) `SESSION_SECRET` حداقل ۳۲ نویسه. برای اجرای محلی روی http از `APP_ENV=development` استفاده کنید.
+>
+> کوکی نشست همیشه `HttpOnly; SameSite=Strict; Path=/` و بدون `Domain` است. پشت Caddy/nginx مقدار
+> `TRUST_PROXY_HOPS=1` بگذارید (Caddy هدر `X-Forwarded-For` را بازنویسی می‌کند و nginx با
+> `$proxy_add_x_forwarded_for` آن را می‌افزاید؛ سرور فقط آخرین ورودی مورد اعتماد را برمی‌دارد).
+> با `TRUST_PROXY_HOPS=0` هدر فوروارد کامل نادیده گرفته می‌شود (IP به‌جای کاربر، IP پروکسی ثبت می‌شود).
+>
 > `SITE_URL` و `FESTIVAL_BASE_URL` هم به‌عنوان **آرگومان بیلد** به ایمیج داده می‌شوند
 > (`docker compose build` آن‌ها را از همین `.env` می‌خواند) و هم در زمان اجرا اعمال می‌شوند.
 
@@ -199,7 +210,9 @@ docker compose exec app sh -c 'tail -n 20 /data/status-events.ndjson | jq'
 ## ۷. چک‌لیست پیش از عملیاتی شدن
 
 - [ ] `SITE_URL` و `FESTIVAL_BASE_URL` روی دامنه‌ی عملیاتی تنظیم و هر دو با HTTPS باز شوند.
-- [ ] `ADMIN_PASSWORD_HASH` برای دبیرخانه تنظیم، گذرواژه در جای امن نگه‌داری و `SESSION_SECRET` جدا از استیجینگ.
+- [ ] `ADMIN_PASSWORD_HASH` برای دبیرخانه تنظیم، گذرواژه در جای امن نگه‌داری و `SESSION_SECRET` (۳۲+ نویسه) جدا از استیجینگ.
+- [ ] `APP_ENV=staging|production`, `SITE_URL=https://…` و کوکی‌های `Secure` تأیید شده باشد (سرور در غیر این صورت عمداً بالا نمی‌آید).
+- [ ] بررسی گردش وضعیت: یک درخواست ساختگی را در کنسول تا «تأیید شده» و «تکمیل شده» ببرید، سپس بازگشایی رسمی را امتحان کنید (`docs/STATUS-WORKFLOW.md`).
 - [ ] `ADMIN_TOKEN` (اگر استفاده می‌شود) حداقل ۳۲ نویسه و جدا از استیجینگ؛ به مرورگر داده نمی‌شود.
 - [ ] `APP_SECRET`, `ADMIN_PASSWORD`, `DATABASE_URL` عملیاتی فقط در `.env` سرور (دسترسی 600).
 - [ ] PostgreSQL هیچ پورت عمومی ندارد (`docker compose` پایگاه‌داده را expose نمی‌کند).

@@ -24,6 +24,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import {
   ADMIN_TOKEN,
   APP_ENV,
+  assertValidConfig,
   DATA_DIR,
   FESTIVAL_BASE_URL,
   HOST,
@@ -293,6 +294,14 @@ const server = createServer(async (request, response) => {
 
 server.keepAliveTimeout = 65_000;
 server.headersTimeout = 70_000;
+
+try {
+  assertValidConfig();
+} catch (error) {
+  log("error", "config_invalid", { message: error.message });
+  for (const line of error.failures ?? []) process.stderr.write(`[config] ${line}\n`);
+  process.exit(1);
+}
 
 server.listen(PORT, HOST, () => {
   log("info", "server_started", {

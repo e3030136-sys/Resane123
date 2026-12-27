@@ -9,6 +9,15 @@ import { fileURLToPath } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
+const num = (value, fallback, { min = 0, max = Number.MAX_SAFE_INTEGER, name = "value" } = {}) => {
+  if (value === undefined || value === "") return fallback;
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed < min || parsed > max) {
+    throw new Error(`${name} must be a number between ${min} and ${max}, received: ${value}`);
+  }
+  return parsed;
+};
+
 const int = (value, fallback, { min = 0, max = Number.MAX_SAFE_INTEGER, name = "value" } = {}) => {
   if (value === undefined || value === "") return fallback;
   const parsed = Number(value);
@@ -44,7 +53,9 @@ export const ADMIN_NAME = (process.env.ADMIN_NAME ?? "دبیرخانه").trim().
 
 export const SITE_URL = absoluteUrl((process.env.SITE_URL ?? "").trim().replace(/\/+$/, ""), "SITE_URL");
 export const FESTIVAL_BASE_URL = absoluteUrl((process.env.FESTIVAL_BASE_URL ?? "").trim(), "FESTIVAL_BASE_URL");
-export const APP_ENV = (process.env.APP_ENV ?? "production").trim();
+/** production | staging | development | test — anything else is treated as production. */
+export const APP_ENV = (process.env.APP_ENV ?? "production").trim().toLowerCase();
+export const PRODUCTION_LIKE = !["development", "dev", "test", "local"].includes(APP_ENV);
 
 export const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS ?? "")
   .split(",")
@@ -54,10 +65,14 @@ export const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS ?? "")
 export const MAX_BODY_BYTES = int(process.env.MAX_BODY_BYTES, 16 * 1024, { min: 1024, max: 1024 * 1024, name: "MAX_BODY_BYTES" });
 
 /** Session lifetime (absolute) and idle timeout for the request console. */
-export const SESSION_TTL_MS = int(process.env.SESSION_TTL_MINUTES, 480, { min: 15, max: 24 * 60, name: "SESSION_TTL_MINUTES" }) * 60_000;
-export const SESSION_IDLE_MS = 60 * 60_000;
+/* Minutes may be fractional so the expiry behaviour can be exercised in tests. */
+export const SESSION_TTL_MS = num(process.env.SESSION_TTL_MINUTES, 480, { min: 0.01, max: 24 * 60, name: "SESSION_TTL_MINUTES" }) * 60_000;
+export const SESSION_IDLE_MS = num(process.env.SESSION_IDLE_MINUTES, 60, { min: 0.01, max: 24 * 60, name: "SESSION_IDLE_MINUTES" }) * 60_000;
 
-/** `Secure` cookies require HTTPS; without SITE_URL (local dev) we fall back to the request scheme. */
+/**
+ * `Secure` cookies require HTTPS. It is inferred from SITE_URL and can be forced,
+ * but in staging/production an insecure value is a start-up failure (see `failures`).
+ */
 export const COOKIE_SECURE = process.env.COOKIE_SECURE
   ? /^(1|true|yes)$/i.test(process.env.COOKIE_SECURE)
   : SITE_URL.startsWith("https://");
@@ -68,17 +83,40 @@ export const SESSION_SECRET = (process.env.SESSION_SECRET ?? "").trim();
 export const adminConfigured = Boolean(ADMIN_PASSWORD_HASH || ADMIN_PASSWORD);
 
 export const warnings = [];
+/** Configuration problems that must stop the process in staging/production. */
+export const failures = [];
 if (!ADMIN_PASSWORD_HASH && ADMIN_PASSWORD) {
   warnings.push("ADMIN_PASSWORD is set in plain text; prefer ADMIN_PASSWORD_HASH (npm run admin:hash) so the secret is not readable from the environment.");
 }
 if (!adminConfigured && ADMIN_TOKEN) {
   warnings.push("ADMIN_TOKEN alone only allows read-only listing; set ADMIN_PASSWORD_HASH to enable the request console.");
 }
-if (adminConfigured && !COOKIE_SECURE) {
-  warnings.push("Admin cookies are not marked Secure because SITE_URL is not https. Use HTTPS in staging and production.");
+if (PRODUCTION_LIKE) {
+  // An administrator session cookie without Secure/HTTPS can be captured on the wire.
+  if (!SITE_URL.startsWith("https://")) {
+    failures.push("SITE_URL must be an absolute https URL in staging/production (admin session cookies are Secure-only).");
+  }
+  if (!COOKIE_SECURE) {
+    failures.push("COOKIE_SECURE disabled while APP_ENV is staging/production: refusing to issue insecure administrator cookies.");
+  }
+  if (adminConfigured && SESSION_SECRET.length < 32) {
+    failures.push("SESSION_SECRET must be set to at least 32 characters in staging/production (npm run admin:hash prints one).");
+  }
+  if (!adminConfigured) {
+    warnings.push("No administrator credential configured: the request console and its API stay disabled.");
+  }
+} else if (adminConfigured && !COOKIE_SECURE) {
+  warnings.push(`Admin cookies are not Secure because APP_ENV=${APP_ENV} and SITE_URL is not https (development only).`);
 }
 if (TRUST_PROXY_HOPS === 0) {
-  warnings.push("TRUST_PROXY_HOPS=0: X-Forwarded-For is ignored. Set it to the number of proxies in front of the app (1 for Caddy/nginx).");
+  warnings.push("TRUST_PROXY_HOPS=0: X-Forwarded-For is ignored for rate limiting and audit IPs. Set it to the number of proxies in front of the app (1 for Caddy/nginx).");
+}
+
+/** Throws in staging/production when the configuration is unsafe; warns in development. */
+export function assertValidConfig() {
+  if (!failures.length) return;
+  const message = ["Invalid configuration:", ...failures.map((line) => `  • ${line}`)].join("\n");
+  throw Object.assign(new Error(message), { code: "CONFIG_INVALID", failures });
 }
 
 export const SITE_ROOT = ROOT;
