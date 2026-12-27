@@ -1,0 +1,47 @@
+<!--meta {
+  "path": "admin.html",
+  "title": "ورود کارکنان | سامانه جشنواره رسانه تراز",
+  "description": "پنل مدیریت محتوا و داوری در سامانه جشنواره. این سایت عمومی هیچ پنل مدیریت محلی ندارد.",
+  "noindex": true
+}-->
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+{{#include partials/head.html}}
+</head>
+<body data-whatsapp="{{site.contact.whatsapp}}">
+{{#include partials/header.html}}
+<main id="main">
+  <section class="section" aria-labelledby="admin-title">
+    <div class="container container--narrow">
+      <div class="card">
+        <span class="card__icon card__icon--gold"><svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-lock"></use></svg></span>
+        <h1 id="admin-title">پنل مدیریت در سامانه جشنواره است</h1>
+        <p class="card__text">
+          این وب‌سایت، پایگاه عمومی معرفی و اطلاع‌رسانی قرارگاه است و هیچ پنل مدیریت یا حساب کاربری محلی ندارد.
+          مدیریت کاربران، محتوا، داوری و گزارش‌ها در سامانه جشنواره انجام می‌شود و دسترسی آن فقط با نقش‌های مجاز و
+          احراز هویت سمت سرور ممکن است.
+        </p>
+        <div class="notice notice--info">
+          نسخه پیشین این صفحه یک پنل نمایشی بود که اطلاعات را فقط در حافظه مرورگر ذخیره می‌کرد و هیچ
+          امنیتی نداشت؛ برای جلوگیری از گمراهی کاربران، حذف شده است.
+        </div>
+        <div class="btn-row">
+          <a class="btn btn--primary" href="{{festivalUrl:/admin}}" data-festival-path="/admin">
+            <svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-external"></use></svg>
+            <span>ورود به پنل سامانه جشنواره</span>
+          </a>
+          <a class="btn btn--outline" href="{{festivalUrl:/login}}" data-festival-path="/login">ورود کاربران</a>
+        </div>
+        <p class="form-note">
+          اگر دسترسی به پنل را از دست داده‌اید، با مدیر سامانه در دفتر مرکزی تماس بگیرید:
+          <a href="tel:{{site.contact.phoneHref}}" dir="ltr">{{site.contact.phone}}</a>
+        </p>
+      </div>
+    </div>
+  </section>
+</main>
+{{#include partials/footer.html}}
+{{#include partials/scripts.html}}
+</body>
+</html>
