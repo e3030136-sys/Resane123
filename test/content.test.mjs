@@ -23,6 +23,18 @@ const hrefsOf = (document) =>
     .filter(Boolean);
 
 describe("document shell", () => {
+  test("every page declares an Open Graph image that exists locally", async () => {
+    for (const page of pages) {
+      const doc = documents.get(page);
+      const image = doc.querySelector('meta[property="og:image"]')?.getAttribute("content") ?? "";
+      assert.ok(image.startsWith("http"), `${page}: og:image must be absolute`);
+      const relative = image.replace(/^https?:\/\/[^/]+\//, "");
+      await assert.doesNotReject(readFile(path.join(ROOT, relative)), `${page}: ${relative} is missing`);
+      assert.match(doc.querySelector('meta[name="twitter:image"]')?.getAttribute("content") ?? "", /og-default\.jpg$/);
+      assert.equal(doc.querySelector('meta[property="og:image:width"]')?.getAttribute("content"), "1200");
+    }
+  });
+
   test("every page is Persian, RTL and has a responsive viewport", () => {
     for (const [page, document] of documents) {
       const html = document.querySelector("html");

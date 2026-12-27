@@ -18,7 +18,7 @@ Persian, RTL, mobile-first, dependency-free front end, with a small server for t
 ```bash
 npm run build          # renders src/ → repository root (index.html, assets/…)
 npm start              # http://localhost:8080  (static + request API)
-npm test               # 38 automated checks: build, content/a11y, API, tariffs
+npm test               # 41 automated checks: build, content/a11y, API, tariffs
 npm run verify         # build + test
 ```
 

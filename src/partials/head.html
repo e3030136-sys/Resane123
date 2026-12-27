@@ -11,11 +11,16 @@
 <meta property="og:locale" content="fa_IR">
 <meta property="og:title" content="{{page.title}}">
 <meta property="og:description" content="{{page.description}}">
-{{#if config.siteUrl}}<meta property="og:url" content="{{page.canonical}}">
-<meta property="og:image" content="{{config.siteUrl}}/{{page.ogImage}}">{{/if}}
+{{#if config.siteUrl}}<meta property="og:url" content="{{page.canonical}}">{{/if}}
+<meta property="og:image" content="{{page.ogImageUrl}}">
+<meta property="og:image:type" content="image/jpeg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="{{site.name}} — {{page.ogImageAlt}}">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="{{page.title}}">
 <meta name="twitter:description" content="{{page.description}}">
+<meta name="twitter:image" content="{{page.ogImageUrl}}">
 <link rel="preload" href="assets/fonts/vazirmatn-arabic-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="assets/css/main.css?v={{assets.cssVersion}}">
 <link rel="icon" href="assets/images/favicon.svg" type="image/svg+xml">

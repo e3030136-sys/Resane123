@@ -70,6 +70,14 @@ test("FESTIVAL_BASE_URL is injected into every festival link at build time", asy
   }
 });
 
+test("Open Graph images are absolute and follow SITE_URL", async () => {
+  const configured = await readFile(path.join(configuredDir, "index.html"), "utf8");
+  assert.match(configured, /<meta property="og:image" content="https:\/\/resane\.example\.test\/assets\/images\/og-default\.jpg">/);
+  assert.match(configured, /<meta name="twitter:image" content="https:\/\/resane\.example\.test\//);
+  const plain = await readFile(path.join(plainDir, "index.html"), "utf8");
+  assert.match(plain, /<meta property="og:image" content="https:\/\/resane123\.example\/assets\/images\/og-default\.jpg">/);
+});
+
 test("runtime config carries the environment values", async () => {
   const config = JSON.parse(
     (await readFile(path.join(configuredDir, "assets/js/runtime-config.js"), "utf8")).replace(/^[\s\S]*?window\.RESANE_CONFIG = /, "").replace(/;\s*$/, ""),

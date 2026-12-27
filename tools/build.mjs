@@ -180,7 +180,10 @@ for (const file of pageFiles) {
     path: outName,
     ...meta,
     canonical: siteUrl ? `${siteUrl}/${outName === "index.html" ? "" : outName}` : "",
-    ogImage: meta.ogImage ?? "assets/images/hero-media-1024.webp",
+    ogImage: meta.ogImage ?? "assets/images/og-default.jpg",
+    ogImageAlt: meta.ogImageAlt ?? "رسانه تراز انقلاب — کارگاه‌ها و جشنواره‌های رسانه‌ای",
+    // Absolute so social crawlers resolve it; the placeholder host is replaced at container start.
+    ogImageUrl: `${siteUrl || "https://resane123.example"}/${meta.ogImage ?? "assets/images/og-default.jpg"}`, 
     navDesktop: renderContext.navDesktop(meta.nav),
     navDrawer: renderContext.navDrawer(meta.nav),
     navBottom: renderContext.navBottom(meta.nav),

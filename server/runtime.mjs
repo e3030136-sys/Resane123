@@ -59,6 +59,18 @@ for (const page of pages) {
   }
 }
 
+/* 2b. canonical host inside Open Graph / canonical tags */
+if (siteUrl) {
+  for (const page of pages) {
+    const file = path.join(ROOT, page);
+    const source = await readFile(file, "utf8");
+    if (source.includes(PLACEHOLDER)) {
+      await writeFile(file, source.split(PLACEHOLDER).join(siteUrl));
+      rewritten += 1;
+    }
+  }
+}
+
 /* 3. canonical domain in sitemap / robots */
 let canonical = 0;
 if (siteUrl) {
