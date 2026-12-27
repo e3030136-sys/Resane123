@@ -1,0 +1,23 @@
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light">
+<title>{{page.title}}</title>
+<meta name="description" content="{{page.description}}">
+{{#if config.siteUrl}}<link rel="canonical" href="{{page.canonical}}">{{/if}}
+<meta name="theme-color" content="{{site.themeColor}}">
+<meta name="robots" content="{{#if page.noindex}}noindex, follow{{/if}}">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="{{site.name}}">
+<meta property="og:locale" content="fa_IR">
+<meta property="og:title" content="{{page.title}}">
+<meta property="og:description" content="{{page.description}}">
+{{#if config.siteUrl}}<meta property="og:url" content="{{page.canonical}}">
+<meta property="og:image" content="{{config.siteUrl}}/{{page.ogImage}}">{{/if}}
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="{{page.title}}">
+<meta name="twitter:description" content="{{page.description}}">
+<link rel="preload" href="assets/fonts/vazirmatn-arabic-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="assets/css/main.css?v={{assets.cssVersion}}">
+<link rel="icon" href="assets/images/favicon.svg" type="image/svg+xml">
+<link rel="manifest" href="assets/site.webmanifest">
+<link rel="apple-touch-icon" href="assets/images/apple-touch-icon.png">
