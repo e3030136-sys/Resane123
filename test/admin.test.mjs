@@ -5,7 +5,7 @@
  */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { chmod, mkdtemp, readFile, rm } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { after, before, describe, test } from "node:test";
@@ -464,8 +464,11 @@ describe("status workflow over the API", () => {
 
 /* ---------------------------------------------------- hardened environments */
 
-async function startServer(extraEnv) {
+async function startServer(extraEnv, seed) {
   const directory = await mkdtemp(path.join(os.tmpdir(), "resane-env-"));
+  // Optional pre-boot hook: writes files into the data directory of the *fresh*
+  // server, which is how the startup-recovery test simulates a crash.
+  if (seed) await seed(directory);
   const port = 25000 + Math.floor(Math.random() * 12000);
   const child = spawn(process.execPath, ["server/index.mjs"], {
     cwd: ROOT,
@@ -487,6 +490,12 @@ async function startServer(extraEnv) {
   child.stderr.on("data", (chunk) => {
     stderr += chunk;
   });
+  // stdout carries the structured JSON log (startup recovery events included).
+  let stdout = "";
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", (chunk) => {
+    stdout += chunk;
+  });
   // Registered immediately so an early exit (fail-fast configuration) is never missed.
   const exited = new Promise((resolve) => child.once("exit", (code) => resolve(code ?? 1)));
   const url = `http://127.0.0.1:${port}`;
@@ -496,6 +505,7 @@ async function startServer(extraEnv) {
     dataDir: directory,
     child,
     stderr: () => stderr,
+    stdout: () => stdout,
     async waitForExit() {
       return child.exitCode !== null ? child.exitCode : exited;
     },
@@ -713,6 +723,99 @@ describe("audit durability over HTTP", () => {
       })).json();
       assert.equal(afterFailure.record.status, "reviewing", "a failed write must not change the status");
       assert.equal(afterFailure.history.length, 1);
+    } finally {
+      await server.stop();
+    }
+  });
+});
+
+/* ------------------------------------------- recovery at startup (real boot) */
+
+describe("startup recovery", () => {
+  test("a crash between commit and audit is repaired before the server accepts work", async () => {
+    const reference = "RS-RC-STRT-01";
+    const txid = "f00dbabe00000001";
+    const at = new Date().toISOString();
+
+    const server = await startServer({ APP_ENV: "test" }, async (directory) => {
+      // Exactly the state a crash leaves behind: intent + committed event, no audit.
+      await writeFile(
+        path.join(directory, "requests.ndjson"),
+        `${JSON.stringify({
+          reference,
+          kind: "newsletter",
+          receivedAt: at,
+          data: { mobile: "09120000777", fullName: "آزمون بازیابی" },
+        })}\n`,
+      );
+      await writeFile(
+        path.join(directory, "status-journal.ndjson"),
+        `${JSON.stringify({
+          txid,
+          phase: "intent",
+          at,
+          reference,
+          action: "transition",
+          from: "new",
+          to: "reviewing",
+          note: "پیش از خطا",
+          actor: "دبیرخانه",
+          ip: null,
+        })}\n`,
+      );
+      await writeFile(
+        path.join(directory, "status-events.ndjson"),
+        `${JSON.stringify({
+          reference,
+          action: "transition",
+          status: "reviewing",
+          from: "new",
+          note: "پیش از خطا",
+          actor: "دبیرخانه",
+          ip: null,
+          at,
+          txid,
+        })}\n`,
+      );
+    });
+
+    try {
+      const health = await fetch(`${server.base}/api/health`);
+      assert.equal(health.status, 200);
+
+      // The repair happens before listen(), so this is already the recovered state.
+      assert.match(server.stdout(), /status_journal_recovered/, "the boot log reports the recovery");
+
+      const auditFile = await readFile(path.join(server.dataDir, "audit.ndjson"), "utf8").catch(() => "");
+      const lines = auditFile
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line))
+        .filter((entry) => entry.txid === txid);
+      assert.equal(lines.length, 1, "the audit line is written exactly once at boot");
+      assert.equal(lines[0].action, "status_changed");
+      assert.equal(lines[0].detail.to, "reviewing");
+
+      const journal = (await readFile(path.join(server.dataDir, "status-journal.ndjson"), "utf8"))
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line))
+        .filter((entry) => entry.txid === txid)
+        .map((entry) => entry.phase);
+      assert.deepEqual(journal, ["intent", "done"], "the transaction is closed, not aborted");
+
+      // And the API agrees with what is on disk.
+      const login = await fetch(`${server.base}/api/admin/session`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ password: PASSWORD }),
+      });
+      const cookieValue = login.headers.get("set-cookie").split(";")[0];
+      const detail = await (await fetch(`${server.base}/api/admin/requests/${reference}`, {
+        headers: { Cookie: cookieValue },
+      })).json();
+      assert.equal(detail.record.status, "reviewing");
+      assert.equal(detail.history.length, 1, "history stays append-only through recovery");
     } finally {
       await server.stop();
     }

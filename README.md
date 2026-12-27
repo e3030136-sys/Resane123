@@ -18,7 +18,7 @@ Persian, RTL, mobile-first, dependency-free front end, with a small server for t
 ```bash
 npm run build                    # renders src/ → repository root (index.html, assets/…)
 npm start                        # http://localhost:8080  (static + request API + console)
-npm test                         # 149 automated checks (unit, build, content/a11y, API, admin, deploy)
+npm test                         # 160 automated checks (unit, build, content/a11y, API, admin, deploy)
 npm run verify                   # build + test
 npm run admin:hash -- "pass"     # scrypt hash for the request-console password
 ```
@@ -126,6 +126,9 @@ search, filter (status, type, date), page through submissions, open one, and mov
   [`docs/STATUS-WORKFLOW.md`](docs/STATUS-WORKFLOW.md).
 * Concurrent decisions are safe: validation and append run inside a per-request critical section and
   the console sends `expectedStatus`, so a stale tab cannot overwrite a newer decision.
+* Status transactions and the journal recovery pass share one FIFO reader/writer lock (transaction =
+  shared slot, recovery = exclusive slot), so recovery can never settle a transaction that is still
+  writing. No timeouts are involved and the lock order is fixed.
 * Status changes are journaled (`intent → event → audit → done`). The event append is the commit
   point, so a failed audit write can never hide the real status: the API answers with the committed
   status plus `auditPending: true` and the journal replay finishes the audit line exactly once.

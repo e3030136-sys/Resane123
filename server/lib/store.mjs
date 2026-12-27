@@ -23,6 +23,10 @@
  *   journal only, keyed by `txid`, so a replay can never duplicate it. If the
  *   event append fails, the intent is marked `aborted` on recovery and no audit
  *   line is ever written for a change that did not happen.
+ * - Transactions and the recovery pass are coordinated by one FIFO reader/writer
+ *   lock: a transaction holds a shared slot for its whole write path, recovery
+ *   needs the exclusive slot. Recovery therefore never sees a live transaction as
+ *   an abandoned one (see "transaction coordinator" below).
  * - One writer process per DATA_DIR is assumed; the queue makes concurrent
  *   requests inside that process safe. See docs/QA-REPORT.md.
  */
@@ -109,6 +113,97 @@ export function withLock(key, task) {
     if (locks.get(key) === tail) locks.delete(key);
   });
   return result;
+}
+
+/* -------------------------------------------------- transaction coordinator */
+
+/**
+ * Two actors touch the journal: status transactions and the recovery pass.
+ * They are coordinated by a single FIFO reader/writer lock:
+ *
+ * - a status transaction holds a **shared** slot for the whole
+ *   `intent → event → audit → done` sequence, so several requests can still be
+ *   updated in parallel;
+ * - recovery holds the **exclusive** slot, so it cannot read or settle the
+ *   journal while any transaction is in flight — an intent without an event is
+ *   therefore always a real dead transaction, never a running one.
+ *
+ * Lock order everywhere: coordinator slot → per-reference lock. Recovery takes no
+ * per-reference lock (and never calls changeStatus), so no cycle can form and no
+ * deadlock is possible. Nothing here is timeout based: an exclusive slot waits
+ * for transactions to actually finish, never for a guess about them.
+ *
+ * Correctness is chosen over throughput on purpose: this is a single-process,
+ * low-volume secretariat console, and journal appends take milliseconds.
+ */
+const coordinator = { shared: 0, exclusive: false, queue: [] };
+
+/** Grants queued slots in FIFO order; an exclusive waiter blocks new shared ones. */
+function pumpSlots() {
+  while (coordinator.queue.length) {
+    const next = coordinator.queue[0];
+    if (next.mode === "exclusive") {
+      if (coordinator.exclusive || coordinator.shared > 0) return;
+      coordinator.queue.shift();
+      coordinator.exclusive = true;
+      next.resolve();
+      return;
+    }
+    if (coordinator.exclusive) return;
+    coordinator.queue.shift();
+    coordinator.shared += 1;
+    next.resolve();
+  }
+}
+
+const acquireSlot = (mode) =>
+  new Promise((resolve) => {
+    coordinator.queue.push({ mode, resolve });
+    pumpSlots();
+  });
+
+function releaseSlot(mode) {
+  if (mode === "exclusive") coordinator.exclusive = false;
+  else coordinator.shared -= 1;
+  pumpSlots();
+}
+
+async function inSlot(mode, task) {
+  await acquireSlot(mode);
+  try {
+    return await task();
+  } finally {
+    releaseSlot(mode);
+  }
+}
+
+/** A status transaction: shared slot, then the per-reference lock inside it. */
+const inStatusTransaction = (task) => inSlot("shared", task);
+
+/** Recovery: waits until every in-flight status transaction has finished. */
+const inRecovery = (task) => inSlot("exclusive", task);
+
+/** Number of transactions currently in flight (used by the startup log and tests). */
+export const inFlightTransactions = () => coordinator.shared;
+
+/* ------------------------------------------------------------ test-only seam */
+
+/**
+ * Hooks that let the test-suite suspend or fail a transaction at a known point,
+ * without sleeps. They are `null` in production and are never set outside tests;
+ * they cannot fabricate a result, they only pause or throw.
+ */
+const journalHooks = { afterIntent: null, afterEvent: null, beforeAudit: null, afterAudit: null };
+
+export function setJournalHooks(hooks = {}) {
+  for (const name of Object.keys(journalHooks)) {
+    journalHooks[name] = typeof hooks[name] === "function" ? hooks[name] : null;
+  }
+}
+
+async function runJournalHook(name) {
+  const hook = journalHooks[name];
+  if (hook) await hook();
 }
 
 export const FILES = {
@@ -339,7 +434,9 @@ async function writeStatusAudit(tx) {
  * after a failed write) never duplicates an audit entry.
  */
 export async function recoverStatusJournal() {
-  return withLock("status-journal", async () => {
+  // Exclusive slot: waits for in-flight transactions to finish, so a live
+  // transaction is never mistaken for an abandoned one.
+  return inRecovery(async () => {
     const [{ items: journal }, { items: events }] = await Promise.all([
       readAll(FILES.journal),
       readAll(FILES.events),
@@ -414,7 +511,8 @@ export async function changeStatus({ reference, status, note = "", actor, ip = n
   if ((NOTE_REQUIRED.has(status) || reopen) && !cleanNote) throw storeError(422, "NOTE_REQUIRED");
   if (cleanNote && cleanNote.length < MIN_NOTE_LENGTH) throw storeError(422, "NOTE_TOO_SHORT");
 
-  return withLock(`request:${reference}`, async () => {
+  // Shared slot for the entire write path + per-reference lock inside it.
+  return inStatusTransaction(() => withLock(`request:${reference}`, async () => {
     const current = await getRequest(reference); // read inside the lock
     if (!current) throw storeError(404, "NOT_FOUND");
 
@@ -441,6 +539,7 @@ export async function changeStatus({ reference, status, note = "", actor, ip = n
     } catch (error) {
       throw writeError(error);
     }
+    await runJournalHook("afterIntent");
 
     // 2. Commit point: after this line the new status is the truth.
     const event = { reference, action, status, from, note: cleanNote, actor, ip, at, txid };
@@ -451,12 +550,15 @@ export async function changeStatus({ reference, status, note = "", actor, ip = n
       // audit line is ever written for a change that did not happen.
       throw writeError(error);
     }
+    await runJournalHook("afterEvent");
 
     // 3. Audit + completion marker. Failures here never undo or hide the commit:
     //    they are reported as pending and repaired by the journal replay.
     let auditPending = false;
     try {
+      await runJournalHook("beforeAudit");
       await writeStatusAudit(intent);
+      await runJournalHook("afterAudit");
       await appendRecord(FILES.journal, { txid, phase: "done", reference, at: new Date().toISOString() });
     } catch {
       auditPending = true;
@@ -479,7 +581,7 @@ export async function changeStatus({ reference, status, note = "", actor, ip = n
     };
     const history = detail?.history ?? [...current.history, event];
     return { event, record, history, auditPending };
-  });
+  }));
 }
 
 export async function stats() {
